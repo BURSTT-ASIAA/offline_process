@@ -609,7 +609,7 @@ if cal_atten:
     #print('debug: max(Hatt)', Hatt.max())
     att0 = Eatt*Hatt if att1d else atten2d(x, y, z, Ehwhm, Hhwhm, Ecent, Ncent)
     print('peak att:', att0.max())
-    inVolt *= att0[np.newaxis,np.newaxis,:,np.newaxis]
+    inVolt *= np.sqrt(att0)[np.newaxis,np.newaxis,:,np.newaxis]
 
 outVolt = np.zeros((nBeam2, nBeam1, nSky, nChan), dtype=complex)
 

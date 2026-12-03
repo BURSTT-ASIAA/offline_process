@@ -596,6 +596,14 @@ for ll in range(nLoop):
 
     if (os.path.isfile(fout) and not redo):
         attrs = getAttrs(fout)
+        if (combine and attrs.get('localip') is not None):
+            # the stored covariance keeps the input order it was made with; the geometry (pos, aref,
+            # tauGeo) and the rowNN output folders follow the order of the files given now
+            stored_rows = [int((x.decode() if isinstance(x,bytes) else str(x)).split('.')[-1])-8
+                    for x in attrs['localip']]
+            if (stored_rows != list(combine_rows)):
+                sys.exit('%s was made with the inputs in row order %s, but the files are given in row order %s.\n'
+                        'Give the files in the same order, or use --redo.'%(fout, stored_rows, list(combine_rows)))
         savN2 = getData(fout, 'N2_scale')
         savW2 = getData(fout, 'W2_scale')
         savV2 = getData(fout, 'V2_scale')
