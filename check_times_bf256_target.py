@@ -322,7 +322,9 @@ station_config = GetStationConfig(sitename)
 print(f'Station Config for {sitename}: ', station_config)
 if station_config:
     sitename = station_config["Name"]
-    theta_rot_deg = station_config["Rotate_deg"]
+    if (theta_rot_deg == 0.0):
+        theta_rot_deg = station_config["Rotate_deg"]
+    print('current theta_rot_deg', theta_rot_deg)
     # overwrite the arguments
     nAnt    = station_config["NAntPerRow"]
     nRow    = station_config["NRow"]

@@ -97,6 +97,123 @@ def rfi_phase_fix(LV, freq, aref, method='interp', thr=0.75, nsig=5., win=33, pa
 inp = sys.argv[0:]
 pg  = inp.pop(0)
 
+def loadNoiseCov(fnoise, nA, freq_ref, localip_ref=None):
+    '''
+    noise covariance in raw voltage units, shape (nChan, nA, nA), from an eigen.h5 file
+    (V3_coeff, W3_coeff and N3_coeff; the coeff covariance is rescaled by the voltage norm)
+    inputs are reordered to localip_ref when both files carry the localip attribute
+    '''
+    V = np.asarray(np.ma.getdata(getData(fnoise, 'V3_coeff')))
+    W = np.asarray(np.ma.getdata(getData(fnoise, 'W3_coeff')))
+    N = np.ma.filled(getData(fnoise, 'N3_coeff'), 0.)       # (nAnt, nChan)
+    fq = np.asarray(np.ma.getdata(getData(fnoise, 'freq')))
+    if (V.shape[1] != nA):
+        sys.exit('noise file %s has %d inputs, expected %d'%(fnoise, V.shape[1], nA))
+    if (not np.allclose(fq, freq_ref)):
+        sys.exit('noise file %s has different channels'%fnoise)
+    R = np.matmul(V*W[:,None,:], V.conj().transpose(0,2,1))
+    n = N.T
+    R *= n[:,:,None]*n[:,None,:]
+    nattrs = getAttrs(fnoise)
+    lip = nattrs.get('localip') if nattrs is not None else None
+    if (localip_ref is not None and lip is not None):
+        lip = [x.decode() if isinstance(x,bytes) else str(x) for x in lip]
+        ref = [x.decode() if isinstance(x,bytes) else str(x) for x in localip_ref]
+        if (sorted(lip) != sorted(ref)):
+            sys.exit('noise file %s covers different FPGAs: %s'%(fnoise, lip))
+        nAf = nA//len(ref)
+        perm = np.concatenate([np.arange(nAf)+lip.index(x)*nAf for x in ref])
+        R = R[:,perm][:,:,perm]
+    return R
+
+
+def noiseLead(V, W, N, Rn, method='gev', load=1e-3, ant_flag=[]):
+    '''
+    leading calibrator mode in the presence of a known noise covariance
+    input:
+        V, W: eigen decomposition of the on-source coeff covariance (nChan,nA,nA), (nChan,nA)
+        N:    its voltage norm (nA, nChan)
+        Rn:   noise covariance in raw voltage units (nChan, nA, nA)
+        method:
+            'gev' solve C a = lam Rn a; the steering vector is Rn^(1/2) times the leading
+                  whitened eigenvector. Insensitive to an overall gain change between the two
+                  data sets, and suppresses RFI/sky that is present in both.
+            'sub' leading eigenvector of C - Rn (needs stable gains between the two data sets)
+    output:
+        LV  (nChan, nA): calibrator steering vector in the normalized-voltage space of V,
+                         same convention as V[:,:,-1]; unit norm
+        lam (nChan,):    leading (generalized) eigenvalue
+    '''
+    n = np.ma.filled(N, 0.).T                               # (nChan, nA)
+    nChan, nA = n.shape
+    C = np.matmul(V*W[:,None,:], V.conj().transpose(0,2,1)) * n[:,:,None]*n[:,None,:]
+    use = np.ones(nA, dtype=bool)
+    use[list(ant_flag)] = False
+    use &= (n > 0).any(axis=0)
+    ui = np.where(use)[0]
+    Cg = C[:,ui][:,:,ui]
+    Rg = Rn[:,ui][:,:,ui]
+    nu = len(ui)
+    LV = np.zeros((nChan, nA), dtype=complex)
+    lam = np.zeros(nChan)
+    if (method == 'sub'):
+        w, v = np.linalg.eigh(Cg - Rg)
+        a = v[:,:,-1]
+        lam = w[:,-1]
+    else:
+        d = np.real(np.einsum('cii->c', Rg))/nu
+        dz = (d <= 0)
+        d[dz] = 1.
+        Rl = Rg + (load*d)[:,None,None]*np.eye(nu)[None]
+        Rl[dz] = np.eye(nu)
+        L = np.linalg.cholesky(Rl)
+        Li = np.linalg.inv(L)
+        M = np.matmul(np.matmul(Li, Cg), Li.conj().transpose(0,2,1))
+        w, v = np.linalg.eigh(M)
+        a = np.matmul(L, v[:,:,-1:])[:,:,0]
+        lam = w[:,-1]
+    ng = n[:,ui]
+    a = np.where(ng > 0, a/np.where(ng > 0, ng, 1.), 0.)    # back to normalized-voltage space
+    a /= np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-30)
+    LV[:,ui] = a
+    return LV, lam
+
+
+def writeRfiModes(fname, sl):
+    '''
+    strongest modes of the noise covariance for inputs sl (one FPGA row), saved for -t pos_rfi
+    (raw 16-bit voltage space, same format as make_rfi_modes.py)
+    '''
+    from make_rfi_modes import rawRowModes, rfiChannels, saveModes
+    R = noise_R[:, sl][:, :, sl]
+    vec, lam, alive = rawRowModes(R, rfim_nmode)
+    rchan = rfiChannels(lam, freq, rfim_thr, rfim_bands)
+    saveModes(fname, vec, lam, rchan, freq, 'raw', np.array(noise_files), rfim_thr, alive)
+    print('rfiModes: %s, %d channels'%(os.path.basename(fname), rchan.sum()))
+
+
+def applyNoise(LV0, V, W, N, nA, localip_ref, ant_flag):
+    '''
+    replace the leading mode LV0 by the noise-corrected solution and report the change
+    '''
+    Rn = None
+    for fn in noise_files:
+        print('loading noise covariance:', fn)
+        R1 = loadNoiseCov(fn, nA, freq, localip_ref)
+        Rn = R1 if Rn is None else Rn + R1
+    Rn /= len(noise_files)
+    global noise_R
+    noise_R = Rn
+    LV, lam = noiseLead(V, W, N, Rn, method=noise_method, load=noise_load, ant_flag=ant_flag)
+    ov = np.abs(np.sum(np.conj(np.ma.filled(LV0,0.))*LV, axis=1))/np.maximum(
+            np.linalg.norm(np.ma.filled(LV0,0.), axis=1), 1e-30)
+    for lo in range(int(flim[0]), int(flim[1]), 50):
+        m = (freq >= lo) & (freq < lo+50)
+        print('  noise-corrected (%s) %d-%d MHz: median lam %.2f, overlap with plain leading mode %.4f'%(
+            noise_method, lo, lo+50, np.median(lam[m]), np.median(ov[m])))
+    return LV, lam
+
+
 bitwidth = 16
 nAnt    = 16
 nChan   = 1024
@@ -143,6 +260,14 @@ nFlag   = 0
 rfi_fix = 'interp'      # 'interp', 'delay' or 'none'
 rfi_thr = 0.75          # flag channels whose model coherence < rfi_thr x median
 rfi_win = 33            # channels used to smooth the residual phase
+## noise covariance (sky/RFI without the calibrator, e.g. NS-off) to improve the calibrator solution
+noise_files  = []       # eigen.h5 files (same inputs and channels) giving the noise covariance
+noise_method = 'gev'    # 'gev': generalized eigenvector C a = lam R a; 'sub': leading mode of C - R
+noise_load   = 1e-3     # diagonal loading of R, fraction of its mean diagonal
+noise_R      = None     # noise covariance (raw units) once loaded, for the rfiModes files
+rfim_thr     = 20.      # rfiModes: keep channels whose leading whitened eigenvalue exceeds this
+rfim_bands   = None     # rfiModes: restrict to these bands [[lo,hi],...] in MHz
+rfim_nmode   = 3        # rfiModes: modes stored per channel
 
 usage   = '''
 compute covariance matrix and save the eigenmodes from a FPGA binary file
@@ -222,6 +347,23 @@ options are:
     --rfi-thr THR   # flag channels whose coherence with the model is below
                     # THR x median (default: %.2f)
     --rfi-win NCH   # channels used to smooth the residual phase (default: %d)
+
+    --noise <eigen.h5>
+                # noise covariance (same inputs, no calibrator: NS-off, off-source, or
+                # the same field at another time) used to improve the calibrator mode.
+                # Repeat the option to average several files. Combine (--combine) and
+                # single-file modes; the files are matched by localip when available.
+    --noise-method gev|sub
+                # gev: generalized eigenvector (C a = lam R a), default
+                # sub: leading mode of C - R (needs identical gains in both data sets)
+    --noise-load L
+                # diagonal loading of R as a fraction of its mean diagonal (1e-3)
+                # with --noise, rfiModes.npz files (strongest RFI modes per row, from the
+                # noise covariance) are written next to antCals.npz, for
+                # zcu216_writeBFM_log.py -t pos_rfi -b3 (see also make_rfi_modes.py)
+    --rfi-modes-thr T       # keep channels with leading whitened eigenvalue above T (20)
+    --rfi-modes-bands 'lo-hi lo-hi'  # restrict the rfiModes channels to these bands (MHz)
+    --rfi-modes-nmode N     # modes stored per channel (3)
 
     (special)
     --no-bitmap # ignore the bitmap
@@ -307,6 +449,20 @@ while (inp):
         redo = True
     elif (k == '--pool'):
         nPool = int(inp.pop(0))
+    elif (k == '--noise'):
+        noise_files.append(inp.pop(0))
+    elif (k == '--noise-method'):
+        noise_method = inp.pop(0)
+        if noise_method not in ('gev', 'sub'):
+            sys.exit('--noise-method must be gev or sub')
+    elif (k == '--noise-load'):
+        noise_load = float(inp.pop(0))
+    elif (k == '--rfi-modes-thr'):
+        rfim_thr = float(inp.pop(0))
+    elif (k == '--rfi-modes-bands'):
+        rfim_bands = [[float(x) for x in b.split('-')] for b in inp.pop(0).split()]
+    elif (k == '--rfi-modes-nmode'):
+        rfim_nmode = int(inp.pop(0))
     elif (k.startswith('-')):
         sys.exit('unknown option: %s'%k)
     else:
@@ -721,6 +877,12 @@ for ll in range(nLoop):
         freq2 = freq*1e6
         c_arr = phiCorr(tauGeo, freq2).conjugate()
         LV3 = savV3[:,:,-1].copy()
+        if (len(noise_files) > 0):
+            LV3, lam_noise = applyNoise(LV3, savV3, savW3, savN3, nAnt3, attrs.get('localip'), ant_flag)
+            adoneh5(fout, LV3, 'lead_noise')
+            adoneh5(fout, lam_noise, 'lam_noise')
+            putAttrs(fout, {'noise_files':noise_files, 'noise_method':noise_method,
+                'noise_load':noise_load}, dest='lead_noise')
         ref = np.ma.exp(1.j*np.ma.angle(LV3[:,aref_index]))
         LV3 /= ref.reshape((-1,1))
         LV3C = LV3*c_arr.T.reshape((nChan3,nAnt3))
@@ -956,6 +1118,8 @@ for ll in range(nLoop):
                     coeff=row_coeff,
                     wt_SEFD=row_wt,
                     SEFD400=row_SEFD)
+            if (noise_R is not None):
+                writeRfiModes(os.path.join(rowdir,outbase+'.rfiModes.npz'), ant_slice)
         t3 = time.time()
         print('... all done. elapsed:',t3-t00)
         continue
@@ -1058,6 +1222,12 @@ for ll in range(nLoop):
 
 
     LV3  = savV3[:,:,-1]                            # uncorrected eigenvector
+    if (len(noise_files) > 0):
+        LV3, lam_noise = applyNoise(LV3, savV3, savW3, savN3, nAnt3, attrs.get('localip'), ant_flag)
+        adoneh5(fout, LV3, 'lead_noise')
+        adoneh5(fout, lam_noise, 'lam_noise')
+        putAttrs(fout, {'noise_files':noise_files, 'noise_method':noise_method,
+            'noise_load':noise_load}, dest='lead_noise')
     ## LV3.shape = (nChan, nAnt)
     ## uncorrected eigenvector, not used
     ref  = np.ma.exp(1.j*np.ma.angle(LV3[:,aref_index]))   # uncorrected phase of antenna aref
@@ -1168,6 +1338,8 @@ for ll in range(nLoop):
 
 
     ## npz with more info
+    if (noise_R is not None and nAnt3 == nAnt):
+        writeRfiModes('%s/%s.rfiModes.npz'%(cdir, fout), slice(0, nAnt))
     fnpz = '%s/%s.antCals.npz'%(cdir, fout)
     np.savez(fnpz,
             attrs=attrs,

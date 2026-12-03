@@ -18,6 +18,7 @@ mode = 'eigen'
 recal_source = None
 
 cals = ['antCal.npy', 'antCal2.npy', 'antCals.npz']
+opt_cals = ['rfiModes.npz']     # copied when present (save_eigenmode.py --noise)
 
 usage = '''
 copy 1st cals into a folder for rfsoc
@@ -109,6 +110,11 @@ if (mode in ('recal', '1stcal')):
             ifile = os.path.join(rowdir, '%s.%s'%(eigen_basename, c))
             ofile = os.path.join(odir, '%s.fpga%s.%s'%(fname, fid, os.path.basename(ifile)))
             copies.append((ifile, ofile))
+        for c in opt_cals:
+            ifile = os.path.join(rowdir, '%s.%s'%(eigen_basename, c))
+            if os.path.isfile(ifile):
+                ofile = os.path.join(odir, '%s.fpga%s.%s'%(fname, fid, os.path.basename(ifile)))
+                copies.append((ifile, ofile))
 
     missing = [ifile for ifile, _ in copies if not os.path.isfile(ifile)]
     if missing:
@@ -158,7 +164,7 @@ for di, d in enumerate(dirs):
             call(f'mkdir {odir}', shell=True)
 
         idir = f'{f}.check'
-        for c in cals:
+        for c in cals + [x for x in opt_cals if os.path.isfile(f'{idir}/{fb}.{x}')]:
             fc = f'{fb}.{c}'
             ifile = f'{idir}/{fc}'
             ofile = f'{odir}/{fname}.fpga{fid}.{fc}'
