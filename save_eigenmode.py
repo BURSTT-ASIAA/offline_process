@@ -232,6 +232,10 @@ no_bitmap = False
 hdlen   = 64
 paylen  = 8192
 combine = False
+group_ts = False     # --group: run each timestamp group of --combine input files
+group_partial = False
+group_jobs = 1
+group_list = False
 redo    = False
 nPool   = 4
 do_model = True
@@ -303,6 +307,16 @@ options are:
                 # file: 64 bytes
                 # (default: %d)
     --combine   # combine the bin files to for a larger covariance matrix
+    --group     # (needs --combine) sort the input files into groups by the timestamp
+                # in the file name and run each group as a separate --combine job
+                # (one 1stcal_<timestamp>.eigen.h5 per group), e.g.
+                #   save_eigenmode.py --combine --group /burstt1?/disk?/data/fpga?.20261203_0[1-3]*Z.bin
+                # groups with fewer files than the largest group are skipped (see --group-partial);
+                # a failed group does not stop the others; exit status 1 if any group failed
+    --group-partial  # also run the groups with fewer files than the largest group
+    --group-jobs N   # run N groups in parallel; each job's output goes to group_<timestamp>.log
+                     # (default: 1, sequential, output to the terminal)
+    --group-list     # only print the groups and the commands, do not run them
     --array <CONFIG>
                 # specify the array config (predefined or a config filename)
                 # (default: %s)
@@ -376,6 +390,9 @@ if (len(inp) < 1):
     sys.exit(usage)
 
 files0 = []
+argv_all = list(inp)    # for --group: the options are passed on to each group's job
+file_pos = []
+skip_pos = []
 while (inp):
     k = inp.pop(0)
     if (k == '--att1d'):
@@ -463,10 +480,23 @@ while (inp):
         rfim_bands = [[float(x) for x in b.split('-')] for b in inp.pop(0).split()]
     elif (k == '--rfi-modes-nmode'):
         rfim_nmode = int(inp.pop(0))
+    elif (k == '--group'):
+        group_ts = True
+        skip_pos.append(len(argv_all)-len(inp)-1)
+    elif (k == '--group-partial'):
+        group_partial = True
+        skip_pos.append(len(argv_all)-len(inp)-1)
+    elif (k == '--group-list'):
+        group_list = True
+        skip_pos.append(len(argv_all)-len(inp)-1)
+    elif (k == '--group-jobs'):
+        skip_pos += [len(argv_all)-len(inp)-1, len(argv_all)-len(inp)]
+        group_jobs = int(inp.pop(0))
     elif (k.startswith('-')):
         sys.exit('unknown option: %s'%k)
     else:
         files0.append(k)
+        file_pos.append(len(argv_all)-len(inp)-1)
 
 # for autoblock
 byteBlockBM = blocklen//8
@@ -500,7 +530,83 @@ if (theta_rot is None):
 print('using theta_rot:', theta_rot)
 
 
+def file_timestamp(fbin):
+    timestamp_matches = re.findall(r'(?<!\d)(\d{8}_\d{6}Z|\d{14})(?!\d)', os.path.basename(fbin))
+    if len(timestamp_matches) != 1:
+        return None
+    timestamp = timestamp_matches[0]
+    if len(timestamp) == 14:
+        timestamp = '%s_%sZ'%(timestamp[:8],timestamp[8:])
+    return timestamp
+
+if (group_ts or group_list or group_partial or group_jobs != 1) and not combine:
+    sys.exit('--group options require --combine')
+if (group_list or group_partial or group_jobs != 1) and not group_ts:
+    sys.exit('--group-partial/--group-jobs/--group-list require --group')
+
+if (combine and group_ts):
+    import subprocess
+    groups = {}
+    for fbin in files0:
+        ts = file_timestamp(fbin)
+        if ts is None:
+            sys.exit('expected one YYYYMMDD_HHMMSSZ or YYYYMMDDHHMMSS timestamp in input filename: %s'%fbin)
+        groups.setdefault(ts, []).append(fbin)
+    if not groups:
+        sys.exit('--group: no input files')
+    if user_fout and len(groups) > 1:
+        sys.exit('-o cannot be used with --group when the files have %d timestamps'%len(groups))
+    nmax = max(len(v) for v in groups.values())
+    drop = set(file_pos) | set(skip_pos)
+    opts = [argv_all[i] for i in range(len(argv_all)) if i not in drop]
+    me = os.path.abspath(pg)
+    jobs = []
+    print('--group: %d input files, %d timestamps'%(len(files0), len(groups)))
+    for ts in sorted(groups):
+        fl = groups[ts]
+        ok = len(fl) == nmax or group_partial
+        print('  %s  %2d files  %s'%(ts, len(fl), 'run' if ok else 'SKIP (fewer than %d files; --group-partial to run)'%nmax))
+        if ok:
+            jobs.append((ts, [sys.executable, '-u', me] + opts + fl))
+    if group_list:
+        for ts, cmd in jobs:
+            print(' '.join(cmd))
+        sys.exit(0)
+    results = {}
+    running = []
+    t0g = time.time()
+    def reap(block):
+        for item in list(running):
+            ts, p, fh = item
+            if block or p.poll() is not None:
+                results[ts] = p.wait()
+                if fh is not None:
+                    fh.close()
+                running.remove(item)
+                print('--group: %s finished, status %d (%.0f s elapsed)'%(ts, results[ts], time.time()-t0g), flush=True)
+                if not block:
+                    return
+    for ts, cmd in jobs:
+        while len(running) >= max(group_jobs, 1):
+            time.sleep(2)
+            reap(False)
+        print('--group: start %s'%ts, flush=True)
+        if group_jobs > 1:
+            fh = open('group_%s.log'%ts, 'w')
+            running.append((ts, subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT), fh))
+        else:
+            running.append((ts, subprocess.Popen(cmd), None))
+            reap(True)
+    while running:
+        reap(True)
+    bad = [ts for ts in results if results[ts] != 0]
+    print('--group: %d groups run, %d failed%s, %d skipped'%(len(results), len(bad), (' (%s)'%' '.join(sorted(bad))) if bad else '', len(groups)-len(jobs)))
+    sys.exit(1 if bad else 0)
+
 if (combine):
+    ts_all = sorted(set(file_timestamp(x) for x in files0) - {None})
+    if len(ts_all) > 1:
+        sys.exit("input files have different timestamps: %s (use --group to run each timestamp separately)"%", ".join(ts_all))
     file_timestamps = {}
     combine_rows = []
     for fbin in files0:
@@ -539,7 +645,7 @@ if (combine):
     rows = combine_rows
     unique_timestamps = sorted(set(file_timestamps.values()))
     if len(unique_timestamps) != 1:
-        sys.exit('input files have different timestamps: %s'%', '.join(unique_timestamps))
+        sys.exit('input files have different timestamps: %s (use --group to run each timestamp separately)'%', '.join(unique_timestamps))
     combine_timestamp = unique_timestamps[0]
     if not user_fout:
         fout = '1stcal_%s.eigen.h5'%combine_timestamp
