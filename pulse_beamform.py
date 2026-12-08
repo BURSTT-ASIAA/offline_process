@@ -287,7 +287,12 @@ CHWIN_S = 1.0                # sweeps longer than this keep per-channel windows 
 ns, col = beam // NB1, beam % NB1
 par = col % 2                # BF512 only: NS matrix parity of the EW column
 t300 = datetime.strptime(ymd + hms, '%Y%m%d%H%M%S.%f').replace(tzinfo=timezone.utc).timestamp()
-tref = t300 + toff           # expected 300-MHz arrival
+tref = t300 + toff           # expected 300-MHz arrival (absolute float: ~0.24 us resolution, only for display/lookups)
+# exact time handling: absolute UNIX times as float64 resolve only 2^-22 s ~ 0.24 us at 1.8e9 s, so every time used for
+# sample alignment is kept relative to TSEC, the integer UNIX second of the reported time (float64 relative: ~1e-12 s)
+TSEC = int(datetime.strptime(ymd + hms[:6], '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc).timestamp())
+t300r = float('0.' + hms.split('.')[1]) if '.' in hms else 0.0     # t300 - TSEC, exact from the string
+trefr = t300r + toff                                               # tref - TSEC
 ts = ymd + '_' + hms[:6]
 tag0 = 'gp_%s_%s_b%d%s' % (ymd, hms.replace('.', ''), beam, '_bf256' if BF256 else '_bf64' if BF64 else '')
 print('%s event %s %s  %sbeam %d = NS %d, EW col %d%s  DM %.2f  t300+toff = %.3f' %
@@ -521,8 +526,19 @@ def extract(o):
         d = np.load(fc, allow_pickle=True)
         inf = d['info']
         inf = json.loads(str(inf)) if inf.dtype.kind == 'U' else inf.item()   # JSON (new) or pickled dict (old caches)
-        tf = d['tfirst']
-        return d['y'], (float(tf) if tf.ndim == 0 else tf), inf
+        cpf_ = inf.get('cpf', CPF or 1); q_ = TF/cpf_                   # counter tick (1.28 us for BF256)
+        if 'tfirst_r' in d.files:                                    # exact-timestamp cache (tfmt 2)
+            tfr = d['tfirst_r'] + (int(d['tsec']) - TSEC)
+        else:                                                        # legacy cache: absolute float64 times (0.24 us)
+            tf = d['tfirst']; t0_ = inf['t0']
+            if BF256 and not inf.get('ordtime', False):              # written before the order-time fix: o*TF/cpf late
+                tf = tf - o*q_; t0_ = t0_ - o*q_; inf['ordtime'] = 'corrected on load'
+            # every stamp is ep + 2 + integer*q_ and 1 s is an integer number of ticks, so the legacy values (error
+            # < 0.12 us < q_/2) snap back exactly to the tick grid relative to the integer second
+            tfr = np.round((tf - TSEC)/q_)*q_
+            inf['t0_r'] = float(np.round((t0_ - TSEC)/q_)*q_); inf['tsec'] = TSEC; inf['tfmt'] = 'legacy, snapped on load'
+        inf['tfirst_r'] = tfr.tolist() if np.ndim(tfr) else float(tfr)
+        return d['y'], (float(tfr) if np.ndim(tfr) == 0 else tfr), inf
     fl = ([files64[o]] if o in files64 else []) if BF64 else glob(pat.format(o=ofmt % o, ts=ts))
     if not fl:
         print('order %02d: no file' % o); return None
@@ -577,11 +593,19 @@ def extract(o):
                   'used for flagging' if use_bm else 'NOT used (inconsistent with the packet counters; --bitmap on forces)'))
         else:
             print('order %02d: no valid bitmap (header block_number %d, packet_number %d, bitmask_offset %d)' % (o, bn, pn, bo))
-    t0 = 2.0 + ep + cref*TF/cpf                               # time of chunk 0
+    # BF256: the 8 orders of one packet time carry consecutive counters (cnt = 8p + const + header order), so the
+    # header order is removed before converting to time; otherwise order o is stamped o*TF/cpf = o*1.28 us late
+    # (found 2026-12-08: FUS x LTN Crab-GP fringe delay rose by 1.28 us per order)
+    ohdr = int(np.frombuffer(P[ks[0], 0, 36:38].tobytes(), '<u2')[0]) if BF256 else 0
+    if BF256 and ohdr != o:
+        print('order %02d: WARNING header order %d differs from the file order' % (o, ohdr))
+    cnt0 = int(cref - ohdr)                                   # counter of chunk 0, order removed (exact integer)
+    t0r = (2 + ep - TSEC) + cnt0*TF/cpf                       # time of chunk 0 relative to TSEC
+    t0 = TSEC + t0r                                           # absolute (display only)
     f_o = FBASE + DF*np.arange(o*NCH - 1, (o + 1)*NCH + 1)
-    tch = tref - KDM*dm*(1/300.**2 - 1/f_o**2)
-    ck0 = max(int(np.floor((tch.min() - PADX - t0)/TF))//NSTK, 0)
-    ck1 = min(int(np.ceil((tch.max() + PADX - t0)/TF))//NSTK + 2, nCk)
+    tch = trefr - KDM*dm*(1/300.**2 - 1/f_o**2)
+    ck0 = max(int(np.floor((tch.min() - PADX - t0r)/TF))//NSTK, 0)
+    ck1 = min(int(np.ceil((tch.max() + PADX - t0r)/TF))//NSTK + 2, nCk)
     if ck0 >= ck1:
         print('order %02d: window outside file' % o); return None
     if BF64:
@@ -598,8 +622,8 @@ def extract(o):
     # per-channel windows when the sweep is long (high DM): keep only each channel's own arrival +- PADX
     # (incl. its intra-channel smear) instead of every channel over the whole sweep
     fe = FBASE + DF*(o*NCH + np.arange(NCH))
-    tlo = tref - KDM*dm*(1/300.**2 - 1/(fe + DF/2)**2) - PADX
-    thi = tref - KDM*dm*(1/300.**2 - 1/(fe - DF/2)**2) + PADX
+    tlo = trefr - KDM*dm*(1/300.**2 - 1/(fe + DF/2)**2) - PADX
+    thi = trefr - KDM*dm*(1/300.**2 - 1/(fe - DF/2)**2) + PADX
     use_win = chwin or (tch.max() - tch.min()) > CHWIN_S
     nbad = nmiss = nseq = nbm = 0
     blk = 4096
@@ -611,7 +635,7 @@ def extract(o):
               '(max %.2f), requant gain |w|^2 median %.2f' % (o, ucol, np.median(gew), gew.min(), np.median(np.sqrt(qew)),
               np.sqrt(qew).max(), np.median(qew)), flush=True)
     if use_win:
-        s0 = np.clip(np.floor((tlo - t0)/TF).astype(int), ck0*NSTK, None)       # first frame of each channel's window
+        s0 = np.clip(np.floor((tlo - t0r)/TF).astype(int), ck0*NSTK, None)      # first frame of each channel's window
         nwin = int(np.ceil((thi - tlo).max()/TF)) + NSTK
         s0 = np.minimum(s0, ck1*NSTK - nwin)
         ck0 = max(int(s0.min())//NSTK, 0); ck1 = min(int(s0.max() + nwin)//NSTK + 1, nCk)
@@ -653,11 +677,17 @@ def extract(o):
         else:
             y[(a - ck0)*NSTK:(b - ck0)*NSTK] = yb
     del m, P
-    tfirst = t0 + s0*TF if use_win else t0 + ck0*NSTK*TF
-    info = dict(file=fn, t0=float(t0), nck=int(nCk), lin=int(lin), nbad=int(nbad), nmiss=int(nmiss), nseq=int(nseq),
+    f0 = s0 if use_win else ck0*NSTK                          # frame index (in the file) of the first cached sample
+    tfirst_r = t0r + f0*TF                                    # relative to TSEC
+    cnt_first = cnt0 + cpf*np.asarray(f0, np.int64)           # exact: t = ep + 2 + cnt_first*TF/cpf
+    tfirst = TSEC + tfirst_r                                  # legacy absolute float (0.24 us resolution)
+    info = dict(file=fn, t0=float(t0), t0_r=float(t0r), tsec=TSEC, ep=int(ep), cnt0=cnt0, tfmt=2,
+                tfirst_r=tfirst_r.tolist() if np.ndim(tfirst_r) else float(tfirst_r), nck=int(nCk), lin=int(lin), nbad=int(nbad), nmiss=int(nmiss), nseq=int(nseq),
                 nbm=int(nbm), bitmap=bool(use_bm), span=float((ck1 - ck0)*NSTK*TF), mode=mode, dcal=dcal, cpf=int(cpf),
-                chwin=bool(use_win), ew=float(ucol) if ucol is not None else None, resteer=bool(resteer))
-    np.savez(fc, y=y, tfirst=tfirst, info=json.dumps(info))      # JSON: readable under any numpy version
+                chwin=bool(use_win), ew=float(ucol) if ucol is not None else None, resteer=bool(resteer),
+                ordtime=bool(BF256), hord=int(ohdr))
+    np.savez(fc, y=y, tfirst=tfirst, tsec=TSEC, tfirst_r=tfirst_r, cnt_first=cnt_first, ep=int(ep), cpf=int(cpf),
+             info=json.dumps(info))                           # JSON: readable under any numpy version
     ntot = (ck1 - ck0)*len(rows)
     print('order %02d: %s  file start %s, %.3f s read; packets flagged %d of %d (%.2f%%): no marker %d, off-sequence %d, '
           'bitmap %s%s' % (o, os.path.basename(fn), datetime.fromtimestamp(t0, timezone.utc).strftime('%H:%M:%S.%f')[:-3],
@@ -666,7 +696,7 @@ def extract(o):
     if nseq > 0.01*ntot:
         print('order %02d: WARNING %.1f%% of the packets in the read window are from another ring pass (corrupted dump)'
               % (o, 100.*nseq/ntot))
-    return y, tfirst, info
+    return y, tfirst_r, info
 
 
 tsub = nfft*TF
@@ -684,7 +714,7 @@ for o in orders:
     r = extract(o)
     if r is None:
         continue
-    y, tfirst, info[o] = r
+    y, tfirst, info[o] = r                                   # tfirst: relative to TSEC
     nblk = y.shape[0]//nfft
     Y = y[:nblk*nfft].reshape(nblk, nfft, NCH)
     if nfft > 1:
@@ -693,7 +723,7 @@ for o in orders:
             Y = np.roll(Y[:, ::-1], 1, axis=1)     # offset m -> -m (bin j <- bin N-j mod N); a plain [::-1] is m -> -m-1
     pw = (Y.real**2 + Y.imag**2).transpose(0, 2, 1).reshape(nblk, nsub).astype(np.float32)   # (t, ch*nfft)
     fo = fsub[o*nsub:(o+1)*nsub]
-    tarr = tref - KDM*dm*(1/300.**2 - 1/fo**2)
+    tarr = trefr - KDM*dm*(1/300.**2 - 1/fo**2)
     tf_sub = np.repeat(tfirst, nfft) if np.ndim(tfirst) else tfirst      # per-channel windows: start time per channel
     st = np.floor((tarr - pad - tf_sub)/tsub).astype(int)
     for j in range(nsub):
@@ -771,7 +801,7 @@ dch = np.nanmean(np.where(good, dn, np.nan).reshape(nOut, -1, nfft), 2)*np.sqrt(
 tag = tag0 + ('_n%d' % nfft) + ('_flip' if flip else '') + xtag
 np.savez(os.path.join(odir, tag + '.npz'), dch=dch, good=good, fsub=fsub, tgrid=tgrid, prof=prof, prof0=prof0, wexp=wexp,
          boxcar=np.array(bx), snr_int=snb, width=nbest*dtb, tcen=tc,
-         t300=t300, toff=toff, dm=dm, beam=beam, ew=ucol if ucol is not None else col, ns_deg=ns_deg if ns_deg is not None else np.nan, nb=nb, nfft=nfft, flip=flip, flipfix=True, foff=foff, info=info)
+         t300=t300, tsec=TSEC, t300_r=t300r, toff=toff, dm=dm, beam=beam, ew=ucol if ucol is not None else col, ns_deg=ns_deg if ns_deg is not None else np.nan, nb=nb, nfft=nfft, flip=flip, flipfix=True, foff=foff, info=info)
 
 import warnings; warnings.simplefilter('ignore')
 import matplotlib; matplotlib.use('Agg')
