@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 '''
 re-form one BF512, BF256 or BF64 beam (NS stage applied offline to the EW-beamformed trigger baseband)
-and dedisperse a pulse, optionally after up-channelizing each 390-kHz channel with an N-point FFT
-("quasi-coherent": intra-channel smearing reduced N times, time resolution N x 2.56 us)
+and dedisperse a pulse. Default (since 2026-12-10): coherent dedispersion within each 390-kHz channel (cohdd.py,
+the chirp removes the intra-channel smear; 2.56-us samples, then averaged to --tbin). --nfft N > 1 instead
+up-channelizes each channel with an N-point FFT ("quasi-coherent": intra-channel smearing reduced N times,
+time resolution N x 2.56 us); --nfft 1 = incoherent only
 
 syntax:
     pulse_beamform.py <YYYYMMDD> <HHMMSS.sss> <beam_id> [options]
@@ -32,7 +34,11 @@ options:
     --dm DM         dispersion measure (default 56.72)
     --toff SEC      empirical offset added to the reported time (default -0.016)
     --pad SEC       half window around the expected arrival in each channel (default 0.05)
-    --nfft N        up-channelization FFT length (default 16; 1 = none)
+    --nfft N        up-channelization FFT length instead of the default coherent dedispersion (N > 1; 1 = incoherent
+                    only, no intra-channel correction)
+    --coh           coherent dedispersion within each channel (the default; cohdd.coherent_dedisperse at the --dm)
+    --inv I         sideband of the channels for --coh: -1 inverted (default: FUS BF256 and LTN/GRN RUDP64 trigger
+                    data), +1 upper. The wrong one doubles the intra-channel smear instead of removing it
     --tbin SEC      output time bin (default 0.25e-3, rounded to a multiple of N x 2.56 us)
     --flip/--noflip undo the spectral inversion within each channel (default --flip: the FFT of a
                     390-kHz channel comes out spectrally inverted; verified on 3 Crab GPs, S/N 48 vs 12).
@@ -56,6 +62,11 @@ options:
     --glob PAT      baseband file pattern, {o} = order, {ts} = YYYYMMDD_HHMMSS
                     (default BF512 /burstt1*/disk*/baseband/baseband*_order{o}_{ts}Z_trig,
                      BF256 /burstt1*/disk*/data/ring?.{ts}Z.trig.o{o}.bin)
+    --files 'F ...' the baseband files to use, instead of searching with --glob (space- or comma-separated;
+                    shell patterns allowed), e.g. a second trigger in the same second (ring0.<ts>Z.trig2.o2.bin, ...).
+                    The order of each file: BF256 from .o<O>.bin, BF512 from _order<OO>_ (else the packet header),
+                    BF64 from the packet header (as with --glob). A .trig<N> (N >= 2) name adds _trig<N> to the output
+                    and cache names, so it does not reuse the cache of the first trigger
     --tag STR       extra suffix for the output names
     --chwin         keep only each channel's own window (arrival +- 0.06 s incl. intra-channel smear) in the cache;
                     automatic when the sweep within an order exceeds 1 s (high DM: bounded memory and cache size)
@@ -111,7 +122,7 @@ options:
 import os
 os.environ.setdefault('MKL_NUM_THREADS', '2')
 os.environ.setdefault('OMP_NUM_THREADS', '2')
-import sys, time, json
+import sys, time, json, re
 from glob import glob
 from datetime import datetime, timezone
 import numpy as np
@@ -127,7 +138,8 @@ inp = [a for a in inp if a not in ('--bf256', '--bf64')]
 if len(inp) < 3:
     sys.exit(__doc__)
 ymd, hms, beam = inp.pop(0), inp.pop(0), int(inp.pop(0))
-dm, toff, pad, nfft, tbin, flip, foff = 56.72, -0.016, 0.05, 16, 0.25e-3, True, 0.
+dm, toff, pad, nfft, tbin, flip, foff = 56.72, -0.016, 0.05, 1, 0.25e-3, True, 0.
+dd, inv_ch = 'coh', -1       # dedispersion within the channels: 'coh' (cohdd), 'upch' (--nfft N > 1), 'incoh' (--nfft 1)
 wexp, wmax = 2., 10e-3
 chwin = False
 dcal = None
@@ -161,12 +173,15 @@ else:
     pat, ofmt, mode = '/burstt1*/disk*/baseband/baseband*_order{o}_{ts}Z_trig', '%02d', 'bf512'
 orders = list(range(NORD))
 xtag = ''
+files_arg = None
 while inp:
     k = inp.pop(0)
     if k == '--dm': dm = float(inp.pop(0))
     elif k == '--toff': toff = float(inp.pop(0))
     elif k == '--pad': pad = float(inp.pop(0))
-    elif k == '--nfft': nfft = int(inp.pop(0))
+    elif k == '--nfft': nfft = int(inp.pop(0)); dd = 'upch' if nfft > 1 else 'incoh'
+    elif k == '--coh': dd, nfft = 'coh', 1
+    elif k == '--inv': inv_ch = int(inp.pop(0))
     elif k == '--tbin': tbin = float(inp.pop(0))
     elif k == '--flip': flip = True
     elif k == '--noflip': flip = False
@@ -177,6 +192,7 @@ while inp:
     elif k == '--logdir': logdir = inp.pop(0)
     elif k == '--odir': odir = inp.pop(0)
     elif k == '--glob': pat = inp.pop(0)
+    elif k == '--files': files_arg = inp.pop(0)
     elif k == '--tag': xtag = inp.pop(0)
     elif k == '--wexp': wexp = float(inp.pop(0))
     elif k == '--chwin': chwin = True
@@ -284,6 +300,14 @@ DF = 0.390625                # MHz per channel
 HD = 64                      # file header bytes
 PADX = 0.06                  # half window kept in the voltage cache (>= pad)
 CHWIN_S = 1.0                # sweeps longer than this keep per-channel windows only (or --chwin)
+if dd == 'coh':
+    import cohdd
+    # a channel's window reaches its arrival (centre) -/+ (PADX + smear/2); cohdd's zero padding affects ~1 smear
+    # (its n_edge) at the ends, so the clean part covers +-pad if PADX >= pad + smear/2 (+ 16 samples), at the
+    # lowest channel (largest smear). Larger windows get their own cache names.
+    sm_ = cohdd.smear_samples([300.], dm)[0]*TF
+    PADX = max(PADX, pad + sm_/2 + 50*TF)
+pxtag = '' if PADX == 0.06 else '_x%.0f' % (PADX*1e3)
 ns, col = beam // NB1, beam % NB1
 par = col % 2                # BF512 only: NS matrix parity of the EW column
 t300 = datetime.strptime(ymd + hms, '%Y%m%d%H%M%S.%f').replace(tzinfo=timezone.utc).timestamp()
@@ -294,6 +318,39 @@ TSEC = int(datetime.strptime(ymd + hms[:6], '%Y%m%d%H%M%S').replace(tzinfo=timez
 t300r = float('0.' + hms.split('.')[1]) if '.' in hms else 0.0     # t300 - TSEC, exact from the string
 trefr = t300r + toff                                               # tref - TSEC
 ts = ymd + '_' + hms[:6]
+files_given, ftag = None, ''
+if files_arg is not None:
+    files_given = []
+    for p_ in files_arg.replace(',', ' ').split():
+        g_ = sorted(glob(os.path.expanduser(p_)))
+        if not g_:
+            sys.exit('--files: no file matches %s' % p_)
+        files_given += [f_ for f_ in g_ if f_ not in files_given]
+    nth_ = sorted({int(m_.group(1)) for m_ in (re.search(r'\.trig(\d+)\.', os.path.basename(f_)) for f_ in files_given) if m_})
+    if nth_:
+        ftag = '_trig' + '_'.join('%d' % n_ for n_ in nth_)
+    print('--files: %d file(s): %s' % (len(files_given), ' '.join(os.path.basename(f_) for f_ in files_given)))
+else:
+    # the writers name a second trigger in the same second .trig2, .trig3, ...: the default patterns take only .trig
+    other_ = sorted(glob(pat.replace('.trig.', '.trig[0-9]*.').replace('_trig', '_trig[0-9]*').format(
+        ts=ts, ts14=ymd + hms[:6], o='*'))) if 'trig' in pat else []
+    if other_:
+        print('NOTE: other triggers in the same second (not used; --files selects them): %s' %
+              ' '.join(sorted({os.path.basename(f_) for f_ in other_})))
+
+
+def file_order(fn):
+    '''order of a baseband file: from its name (BF256 .o<O>.bin, BF512 _order<OO>_), else byte 36 of the first packet'''
+    b_ = os.path.basename(fn)
+    m_ = re.search(r'\.o(\d+)\.bin$', b_) if BF256 else re.search(r'_order(\d+)_', b_) if not BF64 else None
+    if m_:
+        return int(m_.group(1))
+    m_ = np.memmap(fn, np.uint8, 'r')
+    for i in range(64):
+        h = m_[HD + i*PL:HD + i*PL + 64]
+        if bytes(h[58:64]) in (b'BURSTT', b'RSTTTT'):
+            return int(h[36])
+    return None
 tag0 = 'gp_%s_%s_b%d%s' % (ymd, hms.replace('.', ''), beam, '_bf256' if BF256 else '_bf64' if BF64 else '')
 print('%s event %s %s  %sbeam %d = NS %d, EW col %d%s  DM %.2f  t300+toff = %.3f' %
       (mode.upper(), ymd, hms, 'FUS trigger ' if BF64 else '', beam, ns, col, '' if (BF256 or BF64) else ' (parity %d)' % par, dm, tref))
@@ -358,7 +415,7 @@ if BF256:
                             '_n%+.1f' % ns_deg if ns_deg is not None else '_ns%d' % ns)
 elif BF64:
     # files: open every match, read the order of the first valid packet (header byte 36)
-    cand = sorted(glob(pat.format(ts=ts, ts14=ymd + hms[:6], o='*')))
+    cand = files_given if files_given is not None else sorted(glob(pat.format(ts=ts, ts14=ymd + hms[:6], o='*')))
     hord = {}
     for fn in cand:
         m = np.memmap(fn, np.uint8, 'r')
@@ -490,7 +547,7 @@ elif dcal is None:
     dcal = max(cands)[1]
 if not (BF256 or BF64):
     print('NS matrix from', dcal, '(note: assumes it was loaded before the event; check the bfm2 logs)')
-if pad > PADX:
+if pad > PADX - (0 if dd != 'coh' else cohdd.smear_samples([300.], dm)[0]*TF/2):
     sys.exit('pad must be <= %.2f (cache window)' % PADX)
 
 # byte offsets of EW column `col` inside a packet payload: payload element e = ((s*NCH/2+g)*NB1+a)*2+c,
@@ -519,9 +576,17 @@ def pbits(bmb, c0, c1):
     return b[p0 % 8:p0 % 8 + p1 - p0].reshape(-1, NF).astype(bool)
 
 
+tag0 += ftag     # --files with .trig<N>: its own outputs and cache
+if files_given is not None and not BF64:
+    files_by_order = {}
+    for f_ in files_given:
+        files_by_order.setdefault(file_order(f_), []).append(f_)
+    print('--files: orders %s' % sorted(k_ for k_ in files_by_order if k_ is not None))
+
+
 def extract(o):
     '''beam voltages (frames, NCH ch) covering every channel's arrival +- PADX; cached'''
-    fc = os.path.join(cdir, '%s%s_o%02d.npz' % (tag0, '_bm' + bitmap_mode if BF64 and bitmap_mode != 'auto' else '', o))
+    fc = os.path.join(cdir, '%s%s%s_o%02d.npz' % (tag0, '_bm' + bitmap_mode if BF64 and bitmap_mode != 'auto' else '', pxtag, o))
     if os.path.isfile(fc):
         d = np.load(fc, allow_pickle=True)
         inf = d['info']
@@ -539,7 +604,8 @@ def extract(o):
             inf['t0_r'] = float(np.round((t0_ - TSEC)/q_)*q_); inf['tsec'] = TSEC; inf['tfmt'] = 'legacy, snapped on load'
         inf['tfirst_r'] = tfr.tolist() if np.ndim(tfr) else float(tfr)
         return d['y'], (float(tfr) if np.ndim(tfr) == 0 else tfr), inf
-    fl = ([files64[o]] if o in files64 else []) if BF64 else glob(pat.format(o=ofmt % o, ts=ts))
+    fl = ([files64[o]] if o in files64 else []) if BF64 else \
+        files_by_order.get(o, []) if files_given is not None else glob(pat.format(o=ofmt % o, ts=ts))
     if not fl:
         print('order %02d: no file' % o); return None
     fn = fl[0]
@@ -706,8 +772,12 @@ tgrid = (np.arange(nOut) + 0.5)*nb*tsub - pad          # relative to tref, dedis
 nsub = NCH*nfft
 dyn = np.full((nOut, NORD*nsub), np.nan, np.float32)
 fsub = (FBASE + DF*(np.arange(NORD*NCH)[:, None] + foff + (np.arange(nfft)[None, :] - nfft//2)/nfft)).reshape(-1)
-print('nfft %d: sub-channel %.1f kHz, sample %.2f us, output bin %d x = %.3f ms%s' %
-      (nfft, DF/nfft*1e3, tsub*1e6, nb, nb*tsub*1e3, ', flipped' if flip else ''))
+if dd == 'coh':
+    print('coherent dedispersion within each %.1f-kHz channel (cohdd, DM %.3f, inv %+d), sample %.2f us, output bin %d x = %.3f ms'
+          % (DF*1e3, dm, inv_ch, tsub*1e6, nb, nb*tsub*1e3))
+else:
+    print('nfft %d: sub-channel %.1f kHz, sample %.2f us, output bin %d x = %.3f ms%s' %
+          (nfft, DF/nfft*1e3, tsub*1e6, nb, nb*tsub*1e3, ', flipped' if flip and nfft > 1 else ''))
 info = {}
 T0 = time.time()
 for o in orders:
@@ -715,6 +785,16 @@ for o in orders:
     if r is None:
         continue
     y, tfirst, info[o] = r                                   # tfirst: relative to TSEC
+    if dd == 'coh':
+        # each channel (column) is a contiguous series from tfirst; the chirp has zero delay at the channel centre,
+        # so the per-channel shift below (to the arrival at the centre frequency) stays the same
+        t_ = time.time()
+        y, ne_ = cohdd.coherent_dedisperse(y, fsub[o*NCH:(o + 1)*NCH], dm, tsamp_us=TF*1e6, inv=inv_ch, time_axis=0)
+        print('order %02d: coherent dedispersion %.1f s (edge zone %.1f ms)' % (o, time.time() - t_, ne_*TF*1e3), flush=True)
+        # the zero padding lowers the power within ne_ of each end: blank it, so a channel whose +-pad window reaches
+        # into it is dropped (below) rather than biased
+        y[:ne_] = np.nan
+        y[-ne_:] = np.nan
     nblk = y.shape[0]//nfft
     Y = y[:nblk*nfft].reshape(nblk, nfft, NCH)
     if nfft > 1:
@@ -726,11 +806,18 @@ for o in orders:
     tarr = trefr - KDM*dm*(1/300.**2 - 1/fo**2)
     tf_sub = np.repeat(tfirst, nfft) if np.ndim(tfirst) else tfirst      # per-channel windows: start time per channel
     st = np.floor((tarr - pad - tf_sub)/tsub).astype(int)
+    nmiss_ = 0
     for j in range(nsub):
         s = st[j]
         if s < 0 or s + nOut*nb > nblk:
+            nmiss_ += 1
             continue
         dyn[:, o*nsub + j] = pw[s:s + nOut*nb, j].reshape(nOut, nb).mean(1)
+    nmiss_ += int(np.sum(~np.isfinite(dyn[:, o*nsub:(o + 1)*nsub]).any(0))) - nmiss_
+    if nmiss_:
+        print('order %02d: %d of %d (sub-)channels do not cover +-%.0f ms around their arrival%s: dropped' %
+              (o, nmiss_, nsub, pad*1e3, ' (outside the clean part of the coherent window)' if dd == 'coh' else '') +
+              ('; the voltage cache was cut for another --dm/--toff?' if nmiss_ > 0.02*nsub else ''))
     del y, Y, pw
 if not info:
     sys.exit('no data in the event window in any order (see the messages above)')
@@ -798,10 +885,10 @@ if nbest == widths[-1]:
 # per-channel S/N at the peak (sub-channels averaged back to the 390-kHz grid) for the plot
 import warnings; warnings.simplefilter("ignore", RuntimeWarning)
 dch = np.nanmean(np.where(good, dn, np.nan).reshape(nOut, -1, nfft), 2)*np.sqrt(nfft)
-tag = tag0 + ('_n%d' % nfft) + ('_flip' if flip else '') + xtag
+tag = tag0 + ('_coh' if dd == 'coh' else ('_n%d' % nfft) + ('_flip' if flip and nfft > 1 else '')) + xtag
 np.savez(os.path.join(odir, tag + '.npz'), dch=dch, good=good, fsub=fsub, tgrid=tgrid, prof=prof, prof0=prof0, wexp=wexp,
          boxcar=np.array(bx), snr_int=snb, width=nbest*dtb, tcen=tc,
-         t300=t300, tsec=TSEC, t300_r=t300r, toff=toff, dm=dm, beam=beam, ew=ucol if ucol is not None else col, ns_deg=ns_deg if ns_deg is not None else np.nan, nb=nb, nfft=nfft, flip=flip, flipfix=True, foff=foff, info=info)
+         t300=t300, tsec=TSEC, t300_r=t300r, toff=toff, dm=dm, beam=beam, ew=ucol if ucol is not None else col, ns_deg=ns_deg if ns_deg is not None else np.nan, nb=nb, nfft=nfft, flip=flip, flipfix=True, foff=foff, dd=dd, inv=inv_ch, info=info)
 
 import warnings; warnings.simplefilter('ignore')
 import matplotlib; matplotlib.use('Agg')
@@ -819,8 +906,8 @@ bstr = ('FUS beam %d -> %s EW %s, NS %.1f deg' % (beam, site, '%.2f' % ucol if r
        ('beam %d -> EW %s, NS %s' % (beam, '%.2f' % ucol if resteer else '%d' % col,
         '%.1f deg' % ns_deg if ns_deg is not None else 'beam %d' % ns) if BF256 and (resteer or ns_deg is not None)
         else 'beam %d (NS %d, EW %d)' % (beam, ns, col))
-ax[0].set_title('%s %s %s UTC  %s  DM %.2f\nnfft %d (%.1f kHz), bin %.3f ms; t=0: reported t300 %+.0f ms; peak S/N %.1f at %+.2f ms\nf$^{-%g}$-weighted band sum; best boxcar %.2f ms: integrated S/N %.1f' %
-                (mode.upper(), ymd, hms, bstr, dm, nfft, DF/nfft*1e3, nb*tsub*1e3, toff*1e3, prof[pk], tms[pk], wexp, nbest*dtb*1e3, snb), fontsize=9.5)
+ax[0].set_title('%s %s %s UTC  %s  DM %.2f\n%s, bin %.3f ms; t=0: reported t300 %+.0f ms; peak S/N %.1f at %+.2f ms\nf$^{-%g}$-weighted band sum; best boxcar %.2f ms: integrated S/N %.1f' %
+                (mode.upper(), ymd, hms, bstr, dm, 'coherent (cohdd, inv %+d)' % inv_ch if dd == 'coh' else 'nfft %d (%.1f kHz)' % (nfft, DF/nfft*1e3), nb*tsub*1e3, toff*1e3, prof[pk], tms[pk], wexp, nbest*dtb*1e3, snb), fontsize=9.5)
 nf = 8
 dd = np.nanmean(dch.reshape(nOut, -1, nf), 2)
 ff = (FBASE + DF*np.arange(NORD*NCH)).reshape(-1, nf).mean(1)
