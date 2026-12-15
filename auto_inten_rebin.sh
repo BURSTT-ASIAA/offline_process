@@ -6,7 +6,9 @@ usage() {
 Usage: auto_inten_rebin.sh TARGET DATE ZMIN ZMAX ROWS [HOURS]
 
 	TARGET  source name understood by obs_planner.py (for example, Crab or Sun)
-	DATE    local date (UTC+8) in YYMMDD or YYYYMMDD format
+	DATE    local date (UTC+8) in YYMMDD or YYYYMMDD format on which the
+	        +/-HOURS window ends (= the processing date; for Crab in winter
+	        the transit itself can be on the previous local date)
   ZMIN    lower color-scale limit
   ZMAX    upper color-scale limit
   ROWS    rows passed to plot_bf256_16k.py, for example 7 or "0 2 4"

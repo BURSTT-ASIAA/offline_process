@@ -5,6 +5,7 @@ import argparse
 import glob
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,8 +59,19 @@ def timestamp_from_name(path: Path) -> datetime | None:
     return local_time.replace(tzinfo=LOCAL_TZ).astimezone(timezone.utc)
 
 
-def planner_transit(target: str, date: str, planner: Path, site: str) -> datetime:
-    """Get the target transit occurring on the requested local date."""
+def planner_transit(
+    target: str, date: str, planner: Path, site: str, hours: float = 1.5
+) -> datetime:
+    """Pick the transit that belongs to the requested local (UTC+8) date.
+
+    The date is the local date on which the +/-HOURS search window *ends*,
+    i.e. the date the at/cron job runs and the output folder is named after.
+    For daytime calibrators this is the transit date; for a source transiting
+    shortly before local midnight (e.g. Crab in December) the transit itself
+    falls on the previous local date.  If two windows end on the same date
+    (once a year, when the window end crosses midnight), the latest one that
+    has already finished is used.  Falls back to the transit's own local date.
+    """
     date = date.replace("-", "")
     if not re.fullmatch(r"(?:\d{6}|\d{8})", date):
         raise ValueError("local date must be YYMMDD or YYYYMMDD")
@@ -67,8 +79,11 @@ def planner_transit(target: str, date: str, planner: Path, site: str) -> datetim
     local_date = datetime.strptime(
         date, "%Y%m%d" if len(date) == 8 else "%y%m%d"
     ).date()
-    for utc_date in (local_date - timedelta(days=1), local_date):
-        planner_date = utc_date.strftime("%y%m%d")
+    window = timedelta(hours=hours)
+
+    candidates = set()
+    for back in (2, 1, 0):
+        planner_date = (local_date - timedelta(days=back)).strftime("%y%m%d")
         result = subprocess.run(
             [
                 "python",
@@ -87,11 +102,24 @@ def planner_transit(target: str, date: str, planner: Path, site: str) -> datetim
         for line in result.stdout.splitlines():
             fields = line.split()
             if fields and fields[0].lower() == target.lower() and len(fields) >= 5:
-                transit = datetime.strptime(
-                    f"{planner_date}_{fields[4]}", "%y%m%d_%H:%M:%S"
-                ).replace(tzinfo=timezone.utc)
-                if transit.astimezone(LOCAL_TZ).date() == local_date:
-                    return transit
+                candidates.add(
+                    datetime.strptime(
+                        f"{planner_date}_{fields[4]}", "%y%m%d_%H:%M:%S"
+                    ).replace(tzinfo=timezone.utc)
+                )
+
+    def local_day(t: datetime):
+        return t.astimezone(LOCAL_TZ).date()
+
+    ending = sorted(t for t in candidates if local_day(t + window) == local_date)
+    if ending:
+        now = datetime.now(timezone.utc)
+        finished = [t for t in ending if t + window <= now + timedelta(minutes=10)]
+        return finished[-1] if finished else ending[0]
+
+    on_date = sorted(t for t in candidates if local_day(t) == local_date)
+    if on_date:
+        return on_date[0]
     raise ValueError(f"planner returned no transit row for {target!r}")
 
 
@@ -119,7 +147,7 @@ def main() -> int:
         help="UTC transit time: YYYYMMDD_HHMMSS, YYMMDD_HHMMSS, or ISO-8601",
     )
     parser.add_argument("--target", help="source name to pass to obs_planner.py")
-    parser.add_argument("--date", help="local date (UTC+8): YYMMDD or YYYYMMDD")
+    parser.add_argument("--date", help="local date (UTC+8) on which the search window ends: YYMMDD or YYYYMMDD")
     parser.add_argument(
         "--planner",
         type=Path,
@@ -145,7 +173,9 @@ def main() -> int:
         if not args.target or not args.date:
             parser.error("provide TRANSIT, or both --target and --date")
         try:
-            args.transit = planner_transit(args.target, args.date, args.planner, args.site)
+            args.transit = planner_transit(
+                args.target, args.date, args.planner, args.site, args.hours
+            )
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             parser.error(str(exc))
     elif args.target or args.date:
@@ -154,6 +184,11 @@ def main() -> int:
     if args.hours < 0:
         parser.error("--hours must be non-negative")
 
+    print(
+        f"# transit {args.transit:%Y-%m-%dT%H:%M:%SZ} "
+        f"({args.transit.astimezone(LOCAL_TZ):%Y-%m-%d %H:%M:%S} UTC+8)",
+        file=sys.stderr,
+    )
     start = args.transit - timedelta(hours=args.hours)
     end = args.transit + timedelta(hours=args.hours)
     matches = []
