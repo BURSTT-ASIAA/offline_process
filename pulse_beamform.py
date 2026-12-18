@@ -55,9 +55,10 @@ options:
                     loaded at the event, from the latest bfm2 log before it (bf256_bfm2.py, LOGDIR)
                     BF64: the latest second_cal64.py solution before the event in CALDIR (the GRN writer applies
                     phiCorr x normCorr of a --dcal dir, like BF256, but does not log which one)
-    --caldir CALDIR folder searched for the default BF512 / BF64 dcal (default /burstt12/disk12/2nd_cal for BF512,
-                    /burstt6/disk8/2nd_cal for BF64)
-    --logdir DIR    BF256 bfm2 log folder (default /home/ubuntu/burstt-log/bfm2)
+    --caldir CALDIR folder searched for the default BF512 / BF64 dcal (default: the unified /data/2nd_cal; if it
+                    is missing or has no cal_*.check, the legacy folder: BF512 /burstt12/disk12/2nd_cal, BF64 GRN
+                    /burstt6/disk8/2nd_cal, LTN /burstt5/disk1/2nd_cal, KMN /data/wsh/sun-bf16-*)
+    --logdir DIR    bfm2 log folder (default /data/burstt-log/bfm2, else /home/ubuntu/burstt-log/bfm2)
     --odir DIR      output dir (default .); beam voltages are cached in DIR/vcache
     --glob PAT      baseband file pattern, {o} = order, {ts} = YYYYMMDD_HHMMSS
                     (default BF512 /burstt1*/disk*/baseband/baseband*_order{o}_{ts}Z_trig,
@@ -85,20 +86,23 @@ options:
     --ew_nearest    BF64: use the nearest recorded EW column (before 2026-11-25 the only choice) instead of re-steering
                     the EW beam to the computed direction
   BF64 EW re-steering (default): the 16 recorded EW beams of a row are B = D x, x = the row's calibrated antenna
-  voltages, D[c, a] = exp(-2 pi i pos_a sin(th_c)/lam_f) the zcu216 -t pos steering (true delay; output column c =
-  steering index 15-c, np.flip; sin(th_b) = lam400/(16 sep) (b + beam0) + theta_off). A beam toward column u (any
+  voltages, D[c, a] = exp(-2 pi i pos_a sin(th_c)/lam_f) the zcu216 -t pos steering (true delay; recorded column c
+  points at sin(th_c) = lam400/(16 sep) (c + beam0), + theta_off: the convention of sbb_weights.py, confirmed on KMN
+  (beam0 -6.4) with the Crab GP of 2026-12-17, which peaked in column 13 = sin(th) 0.309 for l = +0.299; the earlier
+  'steering index 15-c' model is identical only for a symmetric grid, beam0 = -7.5). A beam toward column u (any
   real value) is s(u) D^-1 B: the calibration and the antenna order cancel, an integer u gives that column exactly.
   D, beam0, theta_off and the antenna positions are read from the zcu216 bfm1 logs in effect at the event.
   Halfway between columns away from 400 MHz the weights grow (|w| up to ~5): system noise is unchanged, but the
   FPGA's 4-bit requantization noise of the beams is amplified by |w|^2 (reported as 'requant gain').
-    --bfm1dir DIR   zcu216 EW-matrix log folder (default /home/ubuntu/burstt-log/bfm1)
+    --bfm1dir DIR   zcu216 EW-matrix log folder (default /data/burstt-log/bfm1, else /home/ubuntu/burstt-log/bfm1)
     --ew_eps E      re-steering weights s D^H (D D^H + E lmax)^-1 (default 0.01). Above 400 MHz the 1-m EW spacing exceeds
                     lam/2, some recorded beams alias and D is near-singular (427, 457, 492, 533 MHz ...): the exact
                     inverse (E -> 0) then has |w| >> 1 and amplifies the 4-bit requantization noise. E = 0.01 maximizes
                     S/N for requant noise of ~1-3% of the beam power (model: S/N within 1-3% of an ideal beam at
                     300-500 MHz, 5-15% below it at 500-700 MHz between columns)
-    --ew_beam0 B    beam0 of the BF64 EW stage for the automatic pick (default -7.5, the zcu216 --beam0 in the bfm1
-                    log; B0329 on 11/05 and 11/14 peaked ~0.5 column higher than this predicts, as if -8.0)
+    --ew_beam0 B    beam0 of the EW stage for the automatic pick (default: the zcu216 --beam0 of the bfm1 logs in effect
+                    at the event, e.g. GRN -7.5, LTN -7.3, KMN -6.4; -7.5 if there is no log. Before 2026-12-18 the pick
+                    always used -7.5. GRN B0329 on 11/05 and 11/14 peaked ~0.5 column higher than -7.5 predicts)
     --rot DEG       array rotation of the BF64 station (default Rotate_deg of getStationConfig)
     --ns_deg DEG    NS beam angle to use instead of the source's NS direction (asin m at the station)
     --site CODE     BF64 station code (getStationConfig; default GRN)
@@ -143,16 +147,16 @@ dd, inv_ch = 'coh', -1       # dedispersion within the channels: 'coh' (cohdd), 
 wexp, wmax = 2., 10e-3
 chwin = False
 dcal = None
-caldir = '/burstt12/disk12/2nd_cal'
-logdir = '/home/ubuntu/burstt-log/bfm2'
+caldir = None                # None: unified /data/2nd_cal, else the legacy folder (see --caldir)
+logdir = None                # None: unified /data/burstt-log/bfm2, else /home/ubuntu/burstt-log/bfm2
 odir = '.'
 bfm2log, sep64, mask64, flim0 = None, None, None, None
 radec, src, site, fus_beam0, ew_man, nsdeg_man, bitmap_mode = None, None, 'GRN', (-7.5, -7.5), None, None, 'auto'
-ew_nearest, bfm1dir = False, '/home/ubuntu/burstt-log/bfm1'
+ew_nearest, bfm1dir = False, None   # bfm1dir None: unified /data/burstt-log/bfm1, else /home/ubuntu/burstt-log/bfm1
 ew_eps = 1e-2      # EW re-steering regularization (x the largest eigenvalue of D D^H): S/N-optimal for ~1-3% requant noise
 site_given = False
 resteer, ucol, ns_deg = False, None, None    # EW re-steering / steered NS angle (BF64, BF256 with --src)
-EW0_64 = -7.5                # BF64 EW stage beam0 (zcu216 -t pos): column c points at l = lam400/(16 dEW) (c + EW0_64)
+EW0_64 = None                # EW stage beam0 override (--ew_beam0); None: from the bfm1 logs (ew_setup), else -7.5
 rot_man = None
 NF, rows = 16, np.arange(14)   # packets (FPGAs = physical rows) per chunk, rows used
 if BF64:
@@ -241,7 +245,7 @@ def ew_setup(t_unix):
         ac = g('--aconf', None)
         pos = None
         if ac:
-            for d_ in ('', '/data/rfsoc/python_zcu216'):
+            for d_ in (UNI_CONF, '/data/rfsoc/python_zcu216', ''):
                 fa = os.path.join(d_, ac)
                 if os.path.isfile(fa):
                     pos = np.loadtxt(fa, usecols=(1,)); break
@@ -267,6 +271,20 @@ def ew_setup(t_unix):
     return dict(beam0=b0, theta_off=th, pos=pos, sep=sep, logs=[q['log'] for q in pars])
 
 
+def ew_pick_pars(t_unix):
+    '''(beam0, theta_off deg, source) of the EW stage for the automatic column pick: --ew_beam0, else the bfm1 logs'''
+    if EW0_64 is not None:
+        return float(EW0_64), 0., '--ew_beam0'
+    ei = ew_setup(t_unix)
+    return float(ei['beam0']), float(ei['theta_off']), ('bfm1 logs' if ei['logs'] else 'default, no bfm1 log')
+
+
+def l_to_col(l, dl, b0, th):
+    '''EW column (real) pointing at direction cosine l: sin(th_c) = dl (c + b0), th_c + theta_off'''
+    x = np.sin(np.arcsin(np.clip(l, -1, 1)) - np.radians(th)) if th else l
+    return x/dl - b0
+
+
 def ew_weights(fMHz, u, ei, eps=None):
     '''(nch, 16) weights: beam toward EW column u = sum_c w[ch, c] B_c (regularized s D^-1, eps x largest eigenvalue)
     and per channel the coherent gain toward u (1 = an ideal beam) and the requantization-noise gain |w|^2'''
@@ -275,8 +293,8 @@ def ew_weights(fMHz, u, ei, eps=None):
     def sint(idx):                      # sin(theta) of steering index idx (zcu216: + theta_off in degrees)
         x = bf64_bfm2.LAM400/(NB1*ei['sep'])*(np.asarray(idx, float) + ei['beam0'])
         return np.sin(np.arcsin(np.clip(x, -1, 1)) + np.radians(ei['theta_off'])) if ei['theta_off'] else x
-    sb = sint(NB1 - 1 - np.arange(NB1))                                   # output column c = steering index 15-c
-    st = sint(NB1 - 1 - u)
+    sb = sint(np.arange(NB1))                                             # recorded column c points at sint(c)
+    st = sint(u)
     D = np.exp(-2j*np.pi*ei['pos'][None, None, :]*sb[None, :, None]/lam[:, None, None])   # (ch, c, a)
     sv = np.exp(-2j*np.pi*ei['pos'][None, :]*st/lam[:, None])                            # (ch, a)
     A = D @ np.conj(np.transpose(D, (0, 2, 1)))                                           # (ch, c, c)
@@ -290,6 +308,36 @@ def ew_weights(fMHz, u, ei, eps=None):
 
 if BF256 and not site_given:
     site = 'FUS'
+
+# ---- unified folders (2026-12-18): /data/2nd_cal, /data/burstt-log/bfm1, /data/burstt-log/bfm2, /data/burstt-config;
+# the legacy locations are used where the unified one does not exist yet (stations being migrated)
+UNI_CAL, UNI_BFM1, UNI_BFM2, UNI_CONF = '/data/2nd_cal', '/data/burstt-log/bfm1', '/data/burstt-log/bfm2', '/data/burstt-config'
+LEGACY_CAL = {'BF512': ['/burstt12/disk12/2nd_cal'], 'GRN': ['/burstt6/disk8/2nd_cal'], 'LTN': ['/burstt5/disk1/2nd_cal'],
+              'KMN': ['/data/wsh/sun-bf16-*']}
+
+
+def first_dir(*cands):
+    '''the first existing folder of cands (the first one if none exists)'''
+    for d_ in cands:
+        if os.path.isdir(d_):
+            return d_
+    return cands[0]
+
+
+def cal_dirs(root):
+    '''cal_*.check folders with a solution_2ndCal.npz under root (root may hold a wildcard)'''
+    return [d_ for d_ in glob(os.path.join(root, 'cal_*.check')) if os.path.isfile(os.path.join(d_, 'solution_2ndCal.npz'))]
+
+
+def cal_roots(key):
+    '''folders to search for the default dcal: --caldir, else the unified folder if it holds any cal, else the legacy one'''
+    if caldir is not None:
+        return [caldir]
+    return [UNI_CAL] if cal_dirs(UNI_CAL) else LEGACY_CAL.get(key, [UNI_CAL])
+
+
+logdir = logdir or first_dir(UNI_BFM2, '/home/ubuntu/burstt-log/bfm2')
+bfm1dir = bfm1dir or first_dir(UNI_BFM1, '/home/ubuntu/burstt-log/bfm1')
 cdir = os.path.join(odir, 'vcache')
 os.makedirs(cdir, exist_ok=True)
 
@@ -382,14 +430,15 @@ if BF256:
             ra_d, dec_d, how = bf64_bfm2.resolve_source(src, t300)
             how = '--src %s (%s)' % (src, how)
         az, el, lg, mg = bf64_bfm2.radec_to_lm(site, ra_d, dec_d, t300)
-        xcol = lg/dlew - EW0_64
+        EWB = ew_pick_pars(t300)
+        xcol = l_to_col(lg, dlew, EWB[0], EWB[1])
         nsd0 = float(np.degrees(np.arcsin(np.clip(mg, -1, 1))))
         xns = mg/dlns - nsb0
         print('direction from %s: J2000 %s %s; %s (lat %s, rot %g deg): az %.1f el %.1f, l %+.4f m %+.4f\n'
-              '    -> EW col %.2f (beam0 %g), NS beam %.2f = %.2f deg; trigger beam: EW col %d, NS beam %d = %.2f deg'
+              '    -> EW col %.2f (beam0 %g, ' + EWB[2] + '), NS beam %.2f = %.2f deg; trigger beam: EW col %d, NS beam %d = %.2f deg'
               % (how, Angle(ra_d, 'deg').to_string('hourangle', sep=':', precision=1, pad=True),
                  Angle(dec_d, 'deg').to_string(sep=':', precision=0, alwayssign=True, pad=True), site, stc['Latitude'],
-                 stc.get('Rotate_deg', 0.), az, el, lg, mg, xcol, EW0_64, xns, nsd0, col, ns, nsd_rt))
+                 stc.get('Rotate_deg', 0.), az, el, lg, mg, xcol, EWB[0], xns, nsd0, col, ns, nsd_rt))
         if el < 0:
             print('WARNING: the direction is below the horizon at %s' % site)
         if abs(xcol - col) > 1 or abs(xns - ns) > 1:
@@ -432,9 +481,9 @@ elif BF64:
         # the real-time writer (rudp64_wrbd_3/write_2nd_matrix_64_log.py) applies --dcal phiCorr x normCorr but does not
         # log the directory: take the latest second_cal64 solution before the event (names cal_YYYYMMDD_HHMMSSZ.check
         # or cal_YYYYMMDDHHMMSS.check)
-        cd64 = caldir if caldir != '/burstt12/disk12/2nd_cal' else '/burstt6/disk8/2nd_cal'
+        cd64 = ' '.join(cal_roots(site))
         cands = []
-        for d_ in glob(os.path.join(cd64, 'cal_*.check')):
+        for d_ in [x for r_ in cal_roots(site) for x in cal_dirs(r_)]:
             stamp = os.path.basename(d_)[4:-6].replace('_', '').rstrip('Z')
             try:
                 tc = datetime.strptime(stamp, '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc).timestamp()
@@ -462,9 +511,10 @@ elif BF64:
         stc['Rotate_deg'] = rot_man
         bf64_bfm2.ROT_OVERRIDE[site] = rot_man
     dl64 = bf64_bfm2.LAM400/(NB1*stc['Spacing_EW_m'])          # EW-beam step in l
+    EWB = ew_pick_pars(t300)                                     # (beam0, theta_off, source) of the EW stage
     def _pick(ra, dec):
         az, el, l, m = bf64_bfm2.radec_to_lm(site, ra, dec, t300)
-        return az, el, l, m, l/dl64 - EW0_64, np.degrees(np.arcsin(np.clip(m, -1, 1)))
+        return az, el, l, m, l_to_col(l, dl64, EWB[0], EWB[1]), np.degrees(np.arcsin(np.clip(m, -1, 1)))
     if radec is not None or src is not None:
         if radec is not None:
             ra_d, dec_d, how = Angle(radec[0], 'hourangle').deg, Angle(radec[1], 'deg').deg, "--radec"
@@ -492,8 +542,8 @@ elif BF64:
         ucol = float(col)
     ns_deg = nsdeg_man if nsdeg_man is not None else nsd
     ns = 0                                                      # the steered NS beam (index in the offline matrix)
-    print('%s (lat %s, rot %g deg): az %.1f el %.1f, l %+.3f m %+.3f -> EW col %.2f (EW beam0 %g; auto %d%s), NS %.2f deg%s' %
-          (site, stc['Latitude'], stc.get('Rotate_deg', 0.), az, el, lg, mg, xcol, EW0_64, col_auto,
+    print('%s (lat %s, rot %g deg): az %.1f el %.1f, l %+.3f m %+.3f -> EW col %.2f (EW beam0 %g from %s; auto %d%s), NS %.2f deg%s' %
+          (site, stc['Latitude'], stc.get('Rotate_deg', 0.), az, el, lg, mg, xcol, EWB[0], EWB[2], col_auto,
            ', using --ew %g' % ew_man if ew_man is not None else '', ns_deg, ' (--ns_deg)' if nsdeg_man is not None else ''))
     if el < 0:
         print('WARNING: the direction is below the horizon at %s' % site)
@@ -535,7 +585,7 @@ elif BF64:
     orders = [o for o in orders if o in files64] or orders
 elif dcal is None:
     cands = []
-    for d in glob(os.path.join(caldir, 'cal_*Z.check')):
+    for d in [x for r_ in cal_roots('BF512') for x in glob(os.path.join(r_, 'cal_*Z.check'))]:
         try:
             tc = datetime.strptime(os.path.basename(d)[4:19], '%Y%m%d_%H%M%S').replace(tzinfo=timezone.utc).timestamp()
         except ValueError:
@@ -543,7 +593,7 @@ elif dcal is None:
         if tc < t300 and os.path.isfile(os.path.join(d, 'solution_2ndCal.npz')):
             cands.append((tc, d))
     if not cands:
-        sys.exit('no 2nd_cal before the event in %s; use --dcal' % caldir)
+        sys.exit('no 2nd_cal before the event in %s; use --dcal' % ' '.join(cal_roots('BF512')))
     dcal = max(cands)[1]
 if not (BF256 or BF64):
     print('NS matrix from', dcal, '(note: assumes it was loaded before the event; check the bfm2 logs)')

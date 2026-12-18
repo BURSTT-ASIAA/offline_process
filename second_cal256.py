@@ -109,7 +109,8 @@ pad  = 32   # fft padding factor; for dividing the lag sample to finer resolutio
 
 site = 'fushan6'
 src  = 'sun'
-cdir_path = '/burstt12/disk12/2nd_cal'
+#cdir_path = '/burstt12/disk12/2nd_cal'
+cdir_path = '/data/2nd_cal'
 if (not os.path.isdir(cdir_path)):
     cdir_path = '.'
 make_copy = True

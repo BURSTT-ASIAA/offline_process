@@ -344,18 +344,21 @@ if station_config:
 #else:
 #    sys.exit('Invalid site name: %s' % sitename)
 
-if (sitename == 'longtien' or sitename.lower()=='ltn'):
-    cdir_path = '/burstt5/disk1/2nd_cal'
+#if (sitename == 'longtien' or sitename.lower()=='ltn'):
+#    cdir_path = '/burstt5/disk1/2nd_cal'
     #theta_rot_deg = 0.5
     #separation_m = 2.0
-elif (sitename == 'lyudao' or sitename.lower()=='grn'):
-    cdir_path = '/burstt6/disk8/2nd_cal'
+#elif (sitename == 'lyudao' or sitename.lower()=='grn'):
+#    cdir_path = '/burstt6/disk8/2nd_cal'
     #separation_m = 1.0
     #theta_rot_deg = 0.0
-elif (sitename == 'fushan6' or sitename.lower()=='fus'):
-    cdir_path = '/burstt12/disk12/2nd_cal'
+#elif (sitename == 'fushan6' or sitename.lower()=='fus'):
+#    cdir_path = '/burstt12/disk12/2nd_cal'
     #theta_rot_deg = -3.0
     #separation_m = 1.0
+
+## unified copy path
+cdir_path = '/data/2nd_cal'
 
 if (not os.path.isdir(cdir_path)):
     cdir_path = '.'
