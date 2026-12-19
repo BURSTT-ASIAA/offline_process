@@ -112,6 +112,12 @@ options:
                     dropped and reported: a sign of a ring-buffer dump problem, not a normal condition.
     --sep M         NS row spacing in m (default: the log value, else 0.5)
     --mask 'rows'   rows to exclude (e.g. '3')
+    --fmask 'R ...' frequency ranges to drop, MHz, e.g. '360-380 411-412' (any mode)
+    --rfi_z Z       automatic RFI flag over the whole window (default 10; 0 = off): a sub-channel is dropped when its
+                    largest |z| (normalised by its off-pulse statistics) exceeds the median over sub-channels by more
+                    than Z x their MAD. Catches RFI bursts inside the pulse window, which the off-pulse test (|z| > 8
+                    off-pulse) misses; a broadband pulse raises all sub-channels together and is not affected.
+                    The flagged frequencies are listed.
     --flim0 F       lower edge of the 1024-ch grid, 300 or 400 MHz (default from the header order)
     BF64 --glob default /burstt*/disk*/data/ring?.{ts}Z.trig.o{o}.bin (all matching files are opened and
     assigned by their header order); {ts14} = YYYYMMDDHHMMSS is also available
@@ -146,6 +152,7 @@ dm, toff, pad, nfft, tbin, flip, foff = 56.72, -0.016, 0.05, 1, 0.25e-3, True, 0
 dd, inv_ch = 'coh', -1       # dedispersion within the channels: 'coh' (cohdd), 'upch' (--nfft N > 1), 'incoh' (--nfft 1)
 wexp, wmax = 2., 10e-3
 chwin = False
+fmask, rfi_z = [], 10.     # --fmask MHz ranges to drop; --rfi_z automatic in-window RFI flag (0: off)
 dcal = None
 caldir = None                # None: unified /data/2nd_cal, else the legacy folder (see --caldir)
 logdir = None                # None: unified /data/burstt-log/bfm2, else /home/ubuntu/burstt-log/bfm2
@@ -214,6 +221,8 @@ while inp:
     elif k == '--bitmap': bitmap_mode = inp.pop(0)
     elif k == '--sep': sep64 = float(inp.pop(0))
     elif k == '--mask': mask64 = [int(x) for x in inp.pop(0).split()]
+    elif k == '--fmask': fmask = [tuple(float(v) for v in x.split('-')) for x in inp.pop(0).replace(',', ' ').split()]
+    elif k == '--rfi_z': rfi_z = float(inp.pop(0))
     elif k == '--flim0': flim0 = float(inp.pop(0))
     elif k == '--radec': radec = inp.pop(0).split()
     elif k == '--site': site = inp.pop(0); site_given = True
@@ -435,10 +444,10 @@ if BF256:
         nsd0 = float(np.degrees(np.arcsin(np.clip(mg, -1, 1))))
         xns = mg/dlns - nsb0
         print('direction from %s: J2000 %s %s; %s (lat %s, rot %g deg): az %.1f el %.1f, l %+.4f m %+.4f\n'
-              '    -> EW col %.2f (beam0 %g, ' + EWB[2] + '), NS beam %.2f = %.2f deg; trigger beam: EW col %d, NS beam %d = %.2f deg'
+              '    -> EW col %.2f (beam0 %g, %s), NS beam %.2f = %.2f deg; trigger beam: EW col %d, NS beam %d = %.2f deg'
               % (how, Angle(ra_d, 'deg').to_string('hourangle', sep=':', precision=1, pad=True),
                  Angle(dec_d, 'deg').to_string(sep=':', precision=0, alwayssign=True, pad=True), site, stc['Latitude'],
-                 stc.get('Rotate_deg', 0.), az, el, lg, mg, xcol, EWB[0], xns, nsd0, col, ns, nsd_rt))
+                 stc.get('Rotate_deg', 0.), az, el, lg, mg, xcol, EWB[0], EWB[2], xns, nsd0, col, ns, nsd_rt))
         if el < 0:
             print('WARNING: the direction is below the horizon at %s' % site)
         if abs(xcol - col) > 1 or abs(xns - ns) > 1:
@@ -885,6 +894,30 @@ good = np.isfinite(dn).all(0) & (sd > 0)
 rr = np.full(dn.shape[1], np.inf)
 rr[good] = np.max(np.abs(dn[off][:, good]), 0)
 good &= rr < 8.             # drop sub-channels with off-pulse outliers (RFI)
+n_off8 = int((~good).sum())
+for lo_, hi_ in fmask:      # manual frequency mask
+    good &= ~((fsub >= lo_) & (fsub < hi_))
+n_fm = int((~good).sum()) - n_off8
+n_rz = 0
+if rfi_z > 0 and good.sum() > 10:   # in-window RFI: largest |z| over the whole window is an outlier among sub-channels
+    zmax = np.full(dn.shape[1], np.nan)
+    zmax[good] = np.max(np.abs(dn[:, good]), 0)
+    zmed = np.median(zmax[good])
+    zmad = 1.4826*np.median(np.abs(zmax[good] - zmed))
+    bad = good & (zmax > zmed + rfi_z*max(zmad, 0.05*zmed))
+    n_rz = int(bad.sum())
+    if n_rz:
+        fb = np.sort(fsub[bad])
+        grp, s0 = [], fb[0]
+        for a_, b_ in zip(fb[:-1], fb[1:]):
+            if b_ - a_ > 0.5:
+                grp.append((s0, a_)); s0 = b_
+        grp.append((s0, fb[-1]))
+        print('RFI (--rfi_z %g): %d sub-channels with an in-window outlier (max |z| > %.1f; median %.1f, MAD %.2f): %s MHz' %
+              (rfi_z, n_rz, zmed + rfi_z*max(zmad, 0.05*zmed), zmed, zmad,
+               ', '.join('%.2f' % a_ if b_ - a_ < 0.2 else '%.2f-%.2f' % (a_, b_) for a_, b_ in grp[:40]) + (' ...' if len(grp) > 40 else '')))
+    good &= ~bad
+print('sub-channels dropped: %d without data or with off-pulse outliers, %d by --fmask, %d in-window RFI (--rfi_z)' % (n_off8, n_fm, n_rz))
 
 
 def band_profile(x):
