@@ -11,6 +11,7 @@ from calibrate_func import *
 from pyplanet import *
 from util_func import *
 from array_func import atten2d, atten2d_azel    # 2D Gaussian antenna attenuation (2026-11-15)
+import ew_resteer as ER                         # EW re-steering of the first-stage beams (2026-12-23)
 
 from  getStationConfig import *
 
@@ -126,6 +127,13 @@ ant_flag = []
 rfi_fix = 'interp'      # 'interp', 'delay' or 'none'
 rfi_thr = 0.75          # flag channels whose model coherence < rfi_thr x median
 rfi_win = 33            # channels used to smooth the residual phase
+## EW beam (2026-12-23): the 16 first-stage beams of each row are combined into a beam toward the calibrator
+ew_mode = 'src'         # 'src' (toward --src), 'peak' (the recorded beam with the most power, the old way), or a column
+ew_eps = 0.01           # regularization of the re-steering weights (x the largest eigenvalue)
+ew_beam0 = None         # first-stage beam0 (default: the zcu216 bfm1 logs)
+ew_site = None          # station code for the source direction (default: from --site)
+bfm1dir = None          # zcu216 bfm1 logs (default /data/burstt-log/bfm1)
+copy_set = False
 chlim = None
 
 ## arbitrary number
@@ -188,8 +196,15 @@ options are:
                 # specify the frequency range in MHz (full 1024ch range)
     --chlim CHMIN CHMAX
                 # specify the delay fitting channel range
-    --bmax BB   # specify the beam number to analyze
-                # default: auto-determine based on integrated intensity
+    --bmax BB   # use the recorded EW beam BB (no re-steering; same as --ew BB)
+    --ew MODE   # EW beam of each row: 'src' (default): the 16 first-stage beams combined into a beam
+                # toward --src (zcu216 bfm1 logs: -t pos*, beam0, theta_off, --aconf; or -t idt);
+                # 'peak': the recorded beam with the most power (before 2026-12-23 the only way);
+                # a number: that recorded beam (integer) or a re-steered column (real)
+    --ew_eps E  # re-steering regularization (default 0.01)
+    --ew_beam0 B  # first-stage beam0 (default: from the bfm1 logs)
+    --ew_site CODE  # station code for the source direction (default: from --site)
+    --bfm1dir DIR   # zcu216 bfm1 log folder (default /data/burstt-log/bfm1)
     --gant G0   # antenna forward gain in dB
                 # default: %.1f
     --hwhm EW NS # enter the EW and NS hphm beam width in deg
@@ -236,6 +251,22 @@ while (inp):
         theta_rot_deg = float(inp.pop(0))
     elif (k == '--bmax'):
         bmax = int(inp.pop(0))
+        ew_mode = 'peak'
+    elif (k == '--ew'):
+        ew_mode = inp.pop(0)
+        if ew_mode not in ('src', 'peak'):
+            try:
+                float(ew_mode)
+            except ValueError:
+                sys.exit('--ew must be src, peak or a column number')
+    elif (k == '--ew_eps'):
+        ew_eps = float(inp.pop(0))
+    elif (k == '--ew_beam0'):
+        ew_beam0 = float(inp.pop(0))
+    elif (k == '--ew_site'):
+        ew_site = inp.pop(0)
+    elif (k == '--bfm1dir'):
+        bfm1dir = inp.pop(0)
     elif (k == '--flim'):
         fmin = float(inp.pop(0))
         fmax = float(inp.pop(0))
@@ -259,6 +290,7 @@ while (inp):
             print("unknown antenna type: [%s]. Ignore"%ant_)
     elif (k == '--copy'):
         cdir_path = inp.pop(0)
+        copy_set = True
     elif (k == '--rfi-fix'):
         rfi_fix = inp.pop(0)
         if rfi_fix not in ('interp', 'delay', 'none'):
@@ -357,8 +389,9 @@ if station_config:
     #theta_rot_deg = -3.0
     #separation_m = 1.0
 
-## unified copy path
-cdir_path = '/data/2nd_cal'
+## unified copy path (a --copy DIR is kept: it used to be overwritten here)
+if not copy_set:
+    cdir_path = '/data/2nd_cal'
 
 if (not os.path.isdir(cdir_path)):
     cdir_path = '.'
@@ -372,8 +405,22 @@ if flim[0] == 400:
 freq_MHz = np.linspace(flim[0], flim[1], nChan0, endpoint=False)
 
 
+## EW beam of this run, and of a cached covariance (no ew_mode.txt: the peak beam, before 2026-12-23)
+if (bmax is not None and ew_mode == 'peak'):
+    ew_tag = 'beam %d' % bmax
+elif (ew_mode == 'peak'):
+    ew_tag = 'peak'
+elif (ew_mode == 'src'):
+    ew_tag = 'src %s' % src
+else:
+    ew_tag = 'column %s' % ew_mode
 if (os.path.isfile('%s/ant_cov_coeff.npy'%cdir)):
-    read_raw = False
+    fe_ = '%s/ew_mode.txt'%cdir
+    tag_ = open(fe_).read().strip() if os.path.isfile(fe_) else 'peak'
+    if (tag_ == ew_tag or (ew_tag == 'peak' and tag_.startswith('beam '))):
+        read_raw = False
+    else:
+        print('cached covariance in %s is for the EW beam "%s", this run "%s": reading the raw data' % (cdir, tag_, ew_tag))
 
 if (read_raw):
     # ## correlate 4 rows of FPGA (each server) separately
@@ -418,8 +465,52 @@ if (read_raw):
     plt.close(fig)
 
 
-    ## choose the peak-beam for correlation
-    spec = spec1[:,:,bb]  # nFPGA * nFrame * nChan0
+    ## EW beam of each row: re-steered toward the calibrator (default), or a recorded beam
+    ew_info = dict(mode=ew_tag)
+    if (ew_mode == 'peak' or (ew_mode not in ('src', 'peak') and float(ew_mode) == int(float(ew_mode)))):
+        if (ew_mode not in ('src', 'peak')):
+            bb = int(float(ew_mode))
+        print('EW: recorded beam %d (%s)' % (bb, ew_tag))
+        spec = spec1[:,:,bb]
+        ew_info.update(beam=int(bb))
+    else:
+        ei = ER.ew_setup(epoch0, bfm1dir=bfm1dir, beam0=ew_beam0)
+        if (ew_mode == 'src'):
+            az_, el_, l_ew, m_ew = ER.source_lm(src, epoch0, ew_site or sitename)
+            print('EW: %s at az %.1f el %.1f deg: l %+.4f, m %+.4f (%s)' % (src, az_, el_, l_ew, m_ew, ew_site or sitename))
+        else:
+            l_ew = float(ER.col_sin(float(ew_mode), ei))
+        w_ew, g_ew, q_ew = ER.ew_weights(freq_MHz, l_ew, ei, eps=ew_eps)
+        print('EW: re-steered: ' + ER.describe(ei, l_ew))
+        print('EW: coherent gain toward the target median %.3f (min %.3f), requantization-noise gain median %.2f; '
+              'nearest recorded beam %d, peak-power beam %d' % (np.median(g_ew), g_ew.min(), np.median(q_ew),
+              int(np.clip(np.rint(ER.l_to_col(l_ew, ei)), 0, nAnt-1)) if ei['type'] != 'idt' else -1, bb))
+        spec = np.ma.array(np.zeros((nFPGA, nFrame, nChan0), dtype=complex), mask=True)
+        for r_ in range(nFPGA):
+            spec[r_] = ER.apply(spec1[r_], w_ew)
+        ew_info.update(l=float(l_ew), type=ei['type'], beam0=ei['beam0'], theta_off=ei['theta_off'], sep=ei['sep'],
+                       eps=ew_eps, logs=ei['logs'], notes=ei['notes'], gain_med=float(np.median(g_ew)),
+                       column=(float(ER.l_to_col(l_ew, ei)) if ei['type'] != 'idt' else None))
+        bb = -1
+        ## intensity of the re-steered beam against the recorded beams
+        inten_r = np.mean(np.ma.abs(spec)**2, axis=2)    # (nFPGA, nFrame)
+        fig, sub = plt.subplots(int(np.ceil(nFPGA/4)), 4, figsize=(16, 3*int(np.ceil(nFPGA/4))), sharex=True, squeeze=False)
+        for r_ in range(nFPGA):
+            ax = sub.flat[r_]
+            ax.plot(xx, inten1[r_].max(axis=1), color='gray', lw=0.8, label='max of recorded beams')
+            ax.plot(xx, inten_r[r_], color='r', lw=0.8, label='re-steered')
+            ax.set_title('row %d' % r_, fontsize=9)
+            if (r_ == 0):
+                ax.legend(fontsize=8)
+        fig.suptitle('%s/intensity_resteered.png: EW %s' % (cdir, ew_tag))
+        fig.tight_layout()
+        fig.savefig('%s/intensity_resteered.png'%cdir)
+        plt.close(fig)
+    import json
+    with open('%s/ew_mode.txt'%cdir, 'w') as fh:
+        print(ew_tag, file=fh)
+    with open('%s/ew_resteer.json'%cdir, 'w') as fh:
+        json.dump(ew_info, fh, indent=1, default=str)
     auto = np.ma.abs(spec).mean(axis=1) # shape=(nFPGA, nChan0)
     coeff1 = np.ma.zeros((nBaseline,nChan0), dtype=complex)
     b = -1
@@ -755,7 +846,8 @@ fcal2 = '%s/solution_2ndCal.npz'%(cdir,)
 phiCorr_lead = np.zeros((1,nFPGA,nChan0), dtype=complex)
 phiCorr_lead[:,:,ch1:ch2] = np.exp(-1.j * np.angle(VrefTau_lead.T)).reshape(1,nFPGA,nChan1)
 np.savez(fcal2, auto2=auto2, tau_i=VrefTau, wt_SEFD=wt_SEFD, phiCorr=phiCorr, normCorr=normCorr, del_SEFD=del_SEFD,
-        tau_i_lead=VrefTau_lead, phiCorr_lead=phiCorr_lead, rfi_fix=rfi_fix, rfi_chan=rfi_chan, rfi_match=rfi_match)
+        tau_i_lead=VrefTau_lead, phiCorr_lead=phiCorr_lead, rfi_fix=rfi_fix, rfi_chan=rfi_chan, rfi_match=rfi_match,
+        ew_mode=(open('%s/ew_mode.txt'%cdir).read().strip() if os.path.isfile('%s/ew_mode.txt'%cdir) else 'peak'))
 # auto2: relative ampld btw rows
 # tau_i: eigenvector including instrument delay and weighting between rows (RFI channels replaced)
 # tau_i_lead, phiCorr_lead: leading-mode solution before the RFI-channel replacement
