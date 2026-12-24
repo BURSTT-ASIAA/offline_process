@@ -239,15 +239,26 @@ def ew_setup(t_unix):
         tl = datetime.strptime(m_.group(1), '%Y%m%d_%H%M%S').replace(tzinfo=timezone.utc).timestamp()
         if tl < t_unix and tl > last.get(m_.group(2), (0, ''))[0]:
             last[m_.group(2)] = (tl, f)
+    # first-stage type of each FPGA's log; the 2-day window is measured from the newest pos* log (2026-12-24): a newer
+    # log of another type (fpga223 at Fushan: -t st6, 2026-12-22) must not push out the FPGAs in use, and FPGAs of
+    # other types (st6, idt, ...) are not used for beam0 / theta_off / positions
+    cmds = {}
+    for k, (tl, f) in last.items():
+        try:
+            cmds[k] = shlex.split(np.load(f, allow_pickle=True)['attrs'].item()['cmd'])
+        except Exception:
+            pass
+    tp_ = lambda c: c[c.index('-t') + 1] if '-t' in c else 'pos'
+    other = sorted(k for k, c in cmds.items() if not tp_(c).startswith('pos'))
+    if other:
+        print('NOTE: bfm1 logs of other first-stage types ignored: %s' % ', '.join('fpga%s (-t %s)' % (k, tp_(cmds[k])) for k in other))
+    last = {k: v for k, v in last.items() if k in cmds and k not in other}
     if last:
         tmax = max(v[0] for v in last.values())
         last = {k: v for k, v in last.items() if v[0] > tmax - 2*86400}
     pars = []
     for k, (tl, f) in sorted(last.items()):
-        try:
-            cmd = shlex.split(np.load(f, allow_pickle=True)['attrs'].item()['cmd'])
-        except Exception:
-            continue
+        cmd = cmds[k]
         g = lambda o, d: cmd[cmd.index(o) + 1] if o in cmd else d
         b0 = float(g('--beam0', -7.5))
         th = float(g('--theta_off', 0.))
@@ -268,8 +279,8 @@ def ew_setup(t_unix):
         poss = [q['pos'] for q in pars if q['pos'] is not None]
         if len(b0s) > 1 or len(ths) > 1:
             print('WARNING: the FPGAs use different EW beam0 %s / theta_off %s; using the first' % (sorted(b0s), sorted(ths)))
-        if any(q['type'] != 'pos' for q in pars):
-            print('WARNING: EW matrix type not "pos" in %s' % [q['log'] for q in pars if q['type'] != 'pos'])
+        if any(not q["type"].startswith("pos") for q in pars):
+            print("WARNING: EW matrix type not pos* in %s" % [q["log"] for q in pars if not q["type"].startswith("pos")])
         b0, th = pars[0]['beam0'], pars[0]['theta_off']
         if poss:
             pos = poss[0]
@@ -310,7 +321,7 @@ def ew_weights(fMHz, u, ei, eps=None):
     ev = np.linalg.eigvalsh(A)[:, -1]
     A = A + eps*ev[:, None, None]*np.eye(NB1)[None]
     rhs = np.einsum('fca,fa->fc', D, np.conj(sv))                                          # D s^H
-    w = np.conj(np.linalg.solve(A, rhs))                                                   # (ch, c): w = s D^H A^-1
+    w = np.conj(np.linalg.solve(A, rhs[..., None])[..., 0])                                # (numpy 1 and 2)                                                   # (ch, c): w = s D^H A^-1
     gain = np.abs(np.einsum('fc,fca,fa->f', w, D, np.conj(sv)))/len(ei['pos'])
     return w.astype(np.complex64), gain, np.sum(np.abs(w)**2, axis=1)
 
