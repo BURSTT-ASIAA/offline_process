@@ -105,6 +105,7 @@ start_off = 0          # for bf64, 400-600MHz is order=2
 nFrame = 4096 #1000
 
 no_bitmap = False
+msb = False         # --msb: floored 4-bit quantisation, code k stands for k + 0.5 (2026-12-29)
 aref = 0
 pad  = 32   # fft padding factor; for dividing the lag sample to finer resolution
 
@@ -191,6 +192,7 @@ options are:
     --ew_beam0 B  # first-stage beam0 (default: from the bfm1 logs)
     --ew_site CODE  # station code for the source direction (default: from --site)
     --bfm1dir DIR   # zcu216 bfm1 log folder (default /data/burstt-log/bfm1)
+    --msb       # floored 4-bit quantisation (MSB bitstreams): decode code k as k + 0.5
     --copy DIR  # change the copying destination for 2nd_cal results
                 # default: %s
     --rfi-fix METHOD
@@ -266,6 +268,8 @@ while (inp):
         rfi_thr = float(inp.pop(0))
     elif (k == '--rfi-win'):
         rfi_win = int(inp.pop(0))
+    elif (k == '--msb'):
+        msb = True
     elif (k.startswith('_')):
         sys.exit('unknown option: %s'%k)
     else:
@@ -338,7 +342,7 @@ if (read_raw):
         fh0 = open(files[i], 'rb')
         mdict0 = metaRead(fh0)
         #print(mdict0)
-        data0, order0 = loadNode(fh0, 0, nPack, nFPGA=nFPGA, verbose=1, no_bitmap=no_bitmap, get_order=True)
+        data0, order0 = loadNode(fh0, 0, nPack, nFPGA=nFPGA, verbose=1, no_bitmap=no_bitmap, get_order=True, MSB=msb)
         start_chan = nChan * order0
         wfreq = np.arange(start_chan, start_chan+nChan)
         print('order:', order0, data0.shape, 'time', time.time()-t0, 'sec')

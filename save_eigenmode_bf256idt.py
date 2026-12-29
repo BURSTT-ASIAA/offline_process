@@ -107,6 +107,7 @@ fout    = 'recal256_<input timestamp>.eigen.h5'
 user_fout = False
 dcal_dir = None
 no_bitmap = False
+msb = False         # --msb: floored 4-bit quantisation, code k stands for k + 0.5 (2026-12-29)
 hdlen   = 64
 paylen  = 8192
 redo    = False
@@ -190,6 +191,7 @@ options are:
     (special)
     --no-bitmap     # ignore the bitmap
     --4bit          # read 4-bit data
+    --msb           # floored 4-bit quantisation (MSB bitstreams): decode code k as k + 0.5
     --ooff OFF      # offset added to the packet_order
 
 ''' % (pg, nPack, p0, blocklen, nBlock, dead_frac, rfi_fix, rfi_thr, rfi_win, rfi_min, hdver, meta, arr_config, body, site, aref)
@@ -233,6 +235,8 @@ while (inp):
         rfi_thr = float(inp.pop(0))
     elif (k == '--rfi-win'):
         rfi_win = int(inp.pop(0))
+    elif (k == '--msb'):
+        msb = True
     elif (k == '--rfi-min'):
         rfi_min = float(inp.pop(0))
     elif (k == '--dead'):
@@ -392,7 +396,7 @@ for ll in range(nLoop):
                 tsec.append(dt)
             fh = open(fbin, 'rb')
             # spec0.shape = (nFPGA, nFrame, nAnt, nChan)
-            spec0, order0 = loadNode(fh, p0, nPack, nFPGA=nFPGA, order_off=order_off, bitwidth=bitwidth, verbose=1,get_order=True, no_bitmap=no_bitmap)
+            spec0, order0 = loadNode(fh, p0, nPack, nFPGA=nFPGA, order_off=order_off, bitwidth=bitwidth, verbose=1,get_order=True, MSB=msb, no_bitmap=no_bitmap)
             fh.close()
 
             # trasposed shape = (nFPGA, nAnt, nFrame, nChan)

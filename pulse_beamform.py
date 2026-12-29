@@ -31,6 +31,8 @@ syntax:
 options:
     --bf256         BF256 mode (the default; option may appear anywhere); --bf512: the deprecated BF512 system
     --bf64          BF64 mode (option may appear anywhere)
+    --msb           floored 4-bit quantisation (MSB bitstreams, e.g. KMN since 2026-12-29): code k stands for
+                    k + 0.5 (BF64/BF256; BF512 always is); option may appear anywhere
     --dm DM         dispersion measure (default 56.72)
     --toff SEC      empirical offset added to the reported time (default -0.016)
     --pad SEC       half window around the expected arrival in each channel (default 0.05)
@@ -147,7 +149,8 @@ BF64 = '--bf64' in inp
 BF256 = '--bf256' in inp or not (BF64 or '--bf512' in inp)    # default BF256 since 2026-12-25 (BF512 deprecated: --bf512)
 if BF256 and BF64:
     sys.exit('choose one of --bf256, --bf64')
-inp = [a for a in inp if a not in ('--bf256', '--bf64', '--bf512')]
+MSB = '--msb' in inp            # floored 4-bit quantisation: decode code k as k + 0.5 (2026-12-29)
+inp = [a for a in inp if a not in ('--bf256', '--bf64', '--bf512', '--msb')]
 if len(inp) < 3:
     sys.exit(__doc__)
 ymd, hms, beam = inp.pop(0), inp.pop(0), int(inp.pop(0))
@@ -185,6 +188,8 @@ else:
     # 64 B ring header; counter: 8 counts per frame; 4-bit samples coded k+0.5
     NORD, NCH, NB1, NSTK, PL, CPF, OFF = 16, 60, 32, 2, 64 + 3840, 8, 0.5
     pat, ofmt, mode = '/burstt1*/disk*/baseband/baseband*_order{o}_{ts}Z_trig', '%02d', 'bf512'
+if MSB:
+    OFF = 0.5
 orders = list(range(NORD))
 xtag = ''
 files_arg = None
@@ -696,7 +701,7 @@ if files_given is not None and not BF64:
 
 def extract(o):
     '''beam voltages (frames, NCH ch) covering every channel's arrival +- PADX; cached'''
-    fc = os.path.join(cdir, '%s%s%s_o%02d.npz' % (tag0, '_bm' + bitmap_mode if BF64 and bitmap_mode != 'auto' else '', pxtag, o))
+    fc = os.path.join(cdir, '%s%s%s_o%02d.npz' % (tag0, '_bm' + bitmap_mode if BF64 and bitmap_mode != 'auto' else '', pxtag + ('_msb' if MSB and mode != 'bf512' else ''), o))
     if os.path.isfile(fc):
         d = np.load(fc, allow_pickle=True)
         inf = d['info']
