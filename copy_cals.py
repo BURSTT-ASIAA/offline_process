@@ -93,9 +93,25 @@ if (mode in ('recal', '1stcal')):
     copy_rows = sorted(int(os.path.basename(rowdir)[3:]) for rowdir in glob(os.path.join(recal_source,'row[0-9][0-9]')) if os.path.isdir(rowdir))
     if not copy_rows:
         sys.exit('no rowNN directories found in %s'%recal_source)
-    invalid_rows = [row for row in copy_rows if row >= mrow]
+    # rows beyond the site's FPGAs: BF64 recal files always have 4 rows (row00-row03); a site with fewer
+    # FPGAs (KMN: 2) leaves the extra rows empty. Skip an empty one; stop if one holds a solution. (2026-12-29)
+    eigen_basename = source_name[:-6]
+    def row_empty(rr):
+        f = os.path.join(recal_source, 'row%02d'%rr, '%s.antCal.npy'%eigen_basename)
+        if not os.path.isfile(f):
+            return True
+        a = np.load(f)
+        return not (np.isfinite(a) & (a != 0)).any()
+    invalid_rows = [row for row in copy_rows if row >= mrow and not row_empty(row)]
     if invalid_rows:
-        sys.exit('site %s has no FPGA mapping for physical rows: %s'%(site,invalid_rows))
+        sys.exit('site %s has no FPGA mapping for physical rows: %s (they hold solutions)'%(site,invalid_rows))
+    skipped = [row for row in copy_rows if row >= mrow]
+    if skipped:
+        print('skipping empty rows without an FPGA at %s: %s'%(site, skipped))
+    copy_rows = [row for row in copy_rows if row < mrow]
+    for rr in copy_rows:
+        if row_empty(rr):
+            print('WARNING: row%02d (%s) has no solution (antCal all zero); copied anyway'%(rr, fpga_alias[ips[rr]]))
 
     ymd = datetime.strptime(match.group(1), '%Y%m%d').strftime('%y%m%d')
     odir = f'{site}_{mode}_{ymd}'
