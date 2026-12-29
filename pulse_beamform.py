@@ -7,8 +7,8 @@ up-channelizes each channel with an N-point FFT ("quasi-coherent": intra-channel
 time resolution N x 2.56 us); --nfft 1 = incoherent only
 
 syntax:
-    pulse_beamform.py <YYYYMMDD> <HHMMSS.sss> <beam_id> [options]
-    pulse_beamform.py --bf256 <YYYYMMDD> <HHMMSS.sss> <beam_id> [options]
+    pulse_beamform.py <YYYYMMDD> <HHMMSS.sss> <beam_id> [options]          (BF256, the default since 2026-12-25)
+    pulse_beamform.py --bf512 <YYYYMMDD> <HHMMSS.sss> <beam_id> [options]  (the deprecated BF512 system)
     pulse_beamform.py --bf64  <YYYYMMDD> <HHMMSS.sss> <beam_id> [options]
 
     the time is the reported arrival time at 300 MHz (UTC)
@@ -29,7 +29,7 @@ syntax:
            header and mapped to the second_cal64 1024-ch grid: header orders 0/1 -> 300-700 MHz, 2/3 -> 400-800 MHz
            (--flim0 overrides). The counter rate (counts per frame) is measured from each file.
 options:
-    --bf256         BF256 mode (option may appear anywhere)
+    --bf256         BF256 mode (the default; option may appear anywhere); --bf512: the deprecated BF512 system
     --bf64          BF64 mode (option may appear anywhere)
     --dm DM         dispersion measure (default 56.72)
     --toff SEC      empirical offset added to the reported time (default -0.016)
@@ -60,7 +60,10 @@ options:
                     /burstt6/disk8/2nd_cal, LTN /burstt5/disk1/2nd_cal, KMN /data/wsh/sun-bf16-*)
     --logdir DIR    bfm2 log folder (default /data/burstt-log/bfm2, else /home/ubuntu/burstt-log/bfm2)
     --odir DIR      output dir (default .); beam voltages are cached in DIR/vcache
-    --glob PAT      baseband file pattern, {o} = order, {ts} = YYYYMMDD_HHMMSS
+    --glob PAT      baseband file pattern, {o} = order, {ts} = YYYYMMDD_HHMMSS[.mmm]: the trigger time as given
+                    (writers since 2026-12-20 name files ..._HHMMSS.mmmZ...), else the integer second (older files),
+                    else any milliseconds in that second. Without {o} the matching files are assigned to orders by
+                    their names / headers (as --files)
                     (default BF512 /burstt1*/disk*/baseband/baseband*_order{o}_{ts}Z_trig,
                      BF256 /burstt1*/disk*/data/ring?.{ts}Z.trig.o{o}.bin)
     --files 'F ...' the baseband files to use, instead of searching with --glob (space- or comma-separated;
@@ -140,11 +143,11 @@ from bf512_bfm2 import bfm2
 import bf64_bfm2
 
 inp = sys.argv[1:]
-BF256 = '--bf256' in inp
 BF64 = '--bf64' in inp
+BF256 = '--bf256' in inp or not (BF64 or '--bf512' in inp)    # default BF256 since 2026-12-25 (BF512 deprecated: --bf512)
 if BF256 and BF64:
     sys.exit('choose one of --bf256, --bf64')
-inp = [a for a in inp if a not in ('--bf256', '--bf64')]
+inp = [a for a in inp if a not in ('--bf256', '--bf64', '--bf512')]
 if len(inp) < 3:
     sys.exit(__doc__)
 ymd, hms, beam = inp.pop(0), inp.pop(0), int(inp.pop(0))
@@ -249,7 +252,8 @@ def ew_setup(t_unix):
         except Exception:
             pass
     tp_ = lambda c: c[c.index('-t') + 1] if '-t' in c else 'pos'
-    other = sorted(k for k, c in cmds.items() if not tp_(c).startswith('pos'))
+    ok_ = lambda t: t.startswith('pos') or t == 'fft'     # -t fft: spatial FFT, the same phases at every frequency
+    other = sorted(k for k, c in cmds.items() if not ok_(tp_(c)))
     if other:
         print('NOTE: bfm1 logs of other first-stage types ignored: %s' % ', '.join('fpga%s (-t %s)' % (k, tp_(cmds[k])) for k in other))
     last = {k: v for k, v in last.items() if k in cmds and k not in other}
@@ -269,26 +273,36 @@ def ew_setup(t_unix):
                 fa = os.path.join(d_, ac)
                 if os.path.isfile(fa):
                     pos = np.loadtxt(fa, usecols=(1,)); break
-        pars.append(dict(fpga=k, log=os.path.basename(f), beam0=b0, theta_off=th,
-                         pos=np.sort(pos) if pos is not None else None, type=g('-t', 'pos')))
+        tk = g('-t', 'pos')
+        pars.append(dict(fpga=k, log=os.path.basename(f), beam0=b0, theta_off=0. if tk == 'fft' else th,
+                         pos=np.sort(pos) if pos is not None else None, type='fft' if tk == 'fft' else 'pos'))
     sepd = bf64_bfm2.station(site)['Spacing_EW_m']
     pos = np.arange(NB1)*sepd
-    b0, th = -7.5, 0.
+    b0, th, tp = -7.5, 0., 'pos'
     if pars:
         b0s = {q['beam0'] for q in pars}; ths = {q['theta_off'] for q in pars}
         poss = [q['pos'] for q in pars if q['pos'] is not None]
         if len(b0s) > 1 or len(ths) > 1:
             print('WARNING: the FPGAs use different EW beam0 %s / theta_off %s; using the first' % (sorted(b0s), sorted(ths)))
-        if any(not q["type"].startswith("pos") for q in pars):
-            print("WARNING: EW matrix type not pos* in %s" % [q["log"] for q in pars if not q["type"].startswith("pos")])
-        b0, th = pars[0]['beam0'], pars[0]['theta_off']
+        tps = {q['type'] for q in pars}
+        if len(tps) > 1:
+            print('WARNING: the FPGAs use different first-stage types %s; using %s (%s)' %
+                  (sorted(tps), pars[0]['type'], pars[0]['log']))
+        b0, th, tp = pars[0]['beam0'], pars[0]['theta_off'], pars[0]['type']
         if poss:
             pos = poss[0]
             if any(len(p_) != len(pos) or np.abs(p_ - pos).max() > 1e-6 for p_ in poss):
                 print('WARNING: the rows have different antenna position sets; using %s' % pos)
     pos = pos - pos.mean()
     sep = float(np.median(np.diff(np.sort(pos))))
-    return dict(beam0=b0, theta_off=th, pos=pos, sep=sep, logs=[q['log'] for q in pars])
+    return dict(beam0=b0, theta_off=th, pos=pos, sep=sep, logs=[q['log'] for q in pars], type=tp)
+
+
+def ew_setup_type(t_unix):
+    '''first-stage type in effect (pos or fft), quietly'''
+    import io, contextlib
+    with contextlib.redirect_stdout(io.StringIO()):
+        return ew_setup(t_unix).get('type', 'pos')
 
 
 def ew_pick_pars(t_unix):
@@ -315,7 +329,11 @@ def ew_weights(fMHz, u, ei, eps=None):
         return np.sin(np.arcsin(np.clip(x, -1, 1)) + np.radians(ei['theta_off'])) if ei['theta_off'] else x
     sb = sint(np.arange(NB1))                                             # recorded column c points at sint(c)
     st = sint(u)
-    D = np.exp(-2j*np.pi*ei['pos'][None, None, :]*sb[None, :, None]/lam[:, None, None])   # (ch, c, a)
+    if ei.get('type') == 'fft':       # -t fft: D[c, a] = exp(-2 pi i (c + beam0) a / 16), a = position / spacing (zcu216)
+        D = np.broadcast_to(np.exp(-2j*np.pi*(ei['pos']/ei['sep'])[None, None, :]*
+                                   (np.arange(NB1) + ei['beam0'])[None, :, None]/NB1), (len(lam), NB1, NB1))
+    else:
+        D = np.exp(-2j*np.pi*ei['pos'][None, None, :]*sb[None, :, None]/lam[:, None, None])   # (ch, c, a)
     sv = np.exp(-2j*np.pi*ei['pos'][None, :]*st/lam[:, None])                            # (ch, a)
     A = D @ np.conj(np.transpose(D, (0, 2, 1)))                                           # (ch, c, c)
     ev = np.linalg.eigvalsh(A)[:, -1]
@@ -370,11 +388,13 @@ PADX = 0.06                  # half window kept in the voltage cache (>= pad)
 CHWIN_S = 1.0                # sweeps longer than this keep per-channel windows only (or --chwin)
 if dd == 'coh':
     import cohdd
-    # a channel's window reaches its arrival (centre) -/+ (PADX + smear/2); cohdd's zero padding affects ~1 smear
-    # (its n_edge) at the ends, so the clean part covers +-pad if PADX >= pad + smear/2 (+ 16 samples), at the
-    # lowest channel (largest smear). Larger windows get their own cache names.
+    # a channel's window starts at the arrival at its upper edge - PADX, i.e. its centre arrival - PADX - its own
+    # smear/2. The blanked edge zone (cohdd's n_edge) is one order-wide value: the smear of the order's lowest
+    # channel, at most the smear at 300 MHz. So the clean part covers -pad at every channel only if
+    # PADX >= pad + smear(300 MHz) (+ 50 samples). (Until 2026-12-25 pad + smear/2: at DM 162.6 the upper part of
+    # order 0 lost up to 3.4 ms of the -pad end and was dropped.) Larger windows get their own cache names.
     sm_ = cohdd.smear_samples([300.], dm)[0]*TF
-    PADX = max(PADX, pad + sm_/2 + 50*TF)
+    PADX = max(PADX, pad + sm_ + 50*TF)
 pxtag = '' if PADX == 0.06 else '_x%.0f' % (PADX*1e3)
 ns, col = beam // NB1, beam % NB1
 par = col % 2                # BF512 only: NS matrix parity of the EW column
@@ -386,7 +406,28 @@ TSEC = int(datetime.strptime(ymd + hms[:6], '%Y%m%d%H%M%S').replace(tzinfo=timez
 t300r = float('0.' + hms.split('.')[1]) if '.' in hms else 0.0     # t300 - TSEC, exact from the string
 trefr = t300r + toff                                               # tref - TSEC
 ts = ymd + '_' + hms[:6]
+tsf = ymd + '_' + hms if '.' in hms else ts       # file names with milliseconds (writers since 2026-12-20)
+
+
+def glob_ts(p_, **kw):
+    '''files matching pattern p_ with {ts} = the trigger time with milliseconds, else the integer second, else any
+    milliseconds in that second (the first of these that matches anything)'''
+    for t_ in dict.fromkeys([tsf, ts, ts + '.[0-9]*']):
+        g_ = sorted(glob(p_.format(ts=t_, ts14=ymd + hms[:6], **kw)))
+        if g_:
+            if t_.endswith('*'):
+                print('NOTE: no file named for %s or %s; using %s' % (tsf, ts, ' '.join(sorted({os.path.basename(f_) for f_ in g_}))))
+            return g_
+    return []
+
+
 files_given, ftag = None, ''
+if files_arg is None and not BF64 and '{o}' not in pat:
+    # a --glob without {o}: all matching files, assigned to orders by their names (as --files)
+    files_given = glob_ts(pat)
+    if not files_given:
+        sys.exit('--glob: no file matches %s' % pat.format(ts=tsf, ts14=ymd + hms[:6]))
+    print('--glob without {o}: %d file(s): %s' % (len(files_given), ' '.join(os.path.basename(f_) for f_ in files_given)))
 if files_arg is not None:
     files_given = []
     for p_ in files_arg.replace(',', ' ').split():
@@ -400,8 +441,7 @@ if files_arg is not None:
     print('--files: %d file(s): %s' % (len(files_given), ' '.join(os.path.basename(f_) for f_ in files_given)))
 else:
     # the writers name a second trigger in the same second .trig2, .trig3, ...: the default patterns take only .trig
-    other_ = sorted(glob(pat.replace('.trig.', '.trig[0-9]*.').replace('_trig', '_trig[0-9]*').format(
-        ts=ts, ts14=ymd + hms[:6], o='*'))) if 'trig' in pat else []
+    other_ = glob_ts(pat.replace('.trig.', '.trig[0-9]*.').replace('_trig', '_trig[0-9]*'), o='*') if 'trig' in pat else []
     if other_:
         print('NOTE: other triggers in the same second (not used; --files selects them): %s' %
               ' '.join(sorted({os.path.basename(f_) for f_ in other_})))
@@ -466,7 +506,7 @@ if BF256:
         ucol0 = xcol
     ucol = float(np.clip(ew_man if ew_man is not None else ucol0, 0, NB1 - 1))
     col = int(np.rint(ucol))
-    resteer = not ew_nearest and abs(ucol - col) > 0.005
+    resteer = not ew_nearest and (abs(ucol - col) > 0.005 or ew_setup_type(t300) == 'fft')
     if not resteer:
         ucol = float(col)
     ns_deg = nsdeg_man if nsdeg_man is not None else nsd0
@@ -484,7 +524,7 @@ if BF256:
                             '_n%+.1f' % ns_deg if ns_deg is not None else '_ns%d' % ns)
 elif BF64:
     # files: open every match, read the order of the first valid packet (header byte 36)
-    cand = files_given if files_given is not None else sorted(glob(pat.format(ts=ts, ts14=ymd + hms[:6], o='*')))
+    cand = files_given if files_given is not None else glob_ts(pat, o='*')
     hord = {}
     for fn in cand:
         m = np.memmap(fn, np.uint8, 'r')
@@ -494,7 +534,7 @@ elif BF64:
                 hord[fn] = int(h[36]); break
         del m
     if not hord:
-        sys.exit('BF64: no readable file matches %s' % pat.format(ts=ts, ts14=ymd + hms[:6], o='*'))
+        sys.exit('BF64: no readable file matches %s' % pat.format(ts=tsf, ts14=ymd + hms[:6], o='*'))
     if flim0 is None:
         flim0 = 400. if min(hord.values()) >= 2 else 300.
     if dcal is None:
@@ -557,7 +597,7 @@ elif BF64:
     col_auto = int(np.clip(np.rint(xcol), 0, NB1 - 1))
     ucol = float(np.clip(ew_man if ew_man is not None else xcol, 0, NB1 - 1))   # EW direction in column units
     col = int(np.rint(ucol))                                                # nearest recorded column
-    resteer = not ew_nearest and abs(ucol - col) > 0.005
+    resteer = not ew_nearest and (abs(ucol - col) > 0.005 or ew_setup_type(t300) == 'fft')
     if not resteer:
         ucol = float(col)
     ns_deg = nsdeg_man if nsdeg_man is not None else nsd
@@ -675,9 +715,12 @@ def extract(o):
         inf['tfirst_r'] = tfr.tolist() if np.ndim(tfr) else float(tfr)
         return d['y'], (float(tfr) if np.ndim(tfr) == 0 else tfr), inf
     fl = ([files64[o]] if o in files64 else []) if BF64 else \
-        files_by_order.get(o, []) if files_given is not None else glob(pat.format(o=ofmt % o, ts=ts))
+        files_by_order.get(o, []) if files_given is not None else glob_ts(pat, o=ofmt % o)
     if not fl:
         print('order %02d: no file' % o); return None
+    if len(fl) > 1:
+        print('order %02d: WARNING %d files match (%s); using the first: give --files to choose' %
+              (o, len(fl), ' '.join(os.path.basename(f_) for f_ in fl)))
     fn = fl[0]
     m = np.memmap(fn, np.uint8, 'r')
     nCk = (m.size - HD)//(PL*NF)
@@ -883,7 +926,7 @@ for o in orders:
             nmiss_ += 1
             continue
         dyn[:, o*nsub + j] = pw[s:s + nOut*nb, j].reshape(nOut, nb).mean(1)
-    nmiss_ += int(np.sum(~np.isfinite(dyn[:, o*nsub:(o + 1)*nsub]).any(0))) - nmiss_
+    nmiss_ += int(np.sum((~np.isfinite(dyn[:, o*nsub:(o + 1)*nsub])).any(0))) - nmiss_    # any non-finite bin
     if nmiss_:
         print('order %02d: %d of %d (sub-)channels do not cover +-%.0f ms around their arrival%s: dropped' %
               (o, nmiss_, nsub, pad*1e3, ' (outside the clean part of the coherent window)' if dd == 'coh' else '') +
