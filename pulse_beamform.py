@@ -518,7 +518,7 @@ if BF256:
     ew_info = ew_setup(t300) if resteer else None
     if resteer:
         print('EW re-steered to column %.2f (recorded columns %d, %d): zcu216 logs %d (%s ...), beam0 %g, theta_off %g deg, '
-              'antenna spacing %.2f m' % (ucol, np.floor(ucol), np.floor(ucol) + 1, len(ew_info['logs']),
+              'antenna spacing %.2f m' % (ucol, np.floor(ucol) % NB1, (np.floor(ucol) + 1) % NB1, len(ew_info['logs']),
               ', '.join(ew_info['logs'][:2]) or 'none (defaults)', ew_info['beam0'], ew_info['theta_off'], ew_info['sep']))
     else:
         print('EW column %d (recorded beam, no re-steering)' % col)
@@ -600,9 +600,14 @@ elif BF64:
             print('    FUS cell edge %s: J2000 %s -> %s EW col %.1f, NS %.1f deg' % (lab, _rd(r_, d_), site, p_[4], p_[5]))
     az, el, lg, mg, xcol, nsd = _pick(ra_d, dec_d)
     col_auto = int(np.clip(np.rint(xcol), 0, NB1 - 1))
-    ucol = float(np.clip(ew_man if ew_man is not None else xcol, 0, NB1 - 1))   # EW direction in column units
-    col = int(np.rint(ucol))                                                # nearest recorded column
-    resteer = not ew_nearest and (abs(ucol - col) > 0.005 or ew_setup_type(t300) == 'fft')
+    ew_fft = ew_setup_type(t300) == 'fft'
+    # -t fft: the 16 spatial-FFT beams cover every direction (unitary; column c and c + 16 are the same beam at a
+    # given frequency), so a direction beyond columns 0 ... 15 is re-steered exactly: no clipping (2026-12-30; before,
+    # the Crab at KMN col 16.1 was steered to col 15, 0.05 in l off, near the first null)
+    ucol = float(ew_man if ew_man is not None else xcol) if ew_fft else \
+        float(np.clip(ew_man if ew_man is not None else xcol, 0, NB1 - 1))   # EW direction in column units
+    col = int(np.rint(ucol)) % NB1 if ew_fft else int(np.rint(ucol))       # nearest recorded column
+    resteer = not ew_nearest and (abs(ucol - np.rint(ucol)) > 0.005 or ew_fft)
     if not resteer:
         ucol = float(col)
     ns_deg = nsdeg_man if nsdeg_man is not None else nsd
@@ -616,13 +621,17 @@ elif BF64:
         print('NOTE: the direction falls near the boundary of EW columns %d and %d; consider also --ew %d' %
               (np.floor(xcol), np.floor(xcol) + 1, np.floor(xcol) + (1 if col_auto == np.floor(xcol) else 0)))
     if not -0.5 <= xcol <= NB1 - 0.5:
-        print('WARNING: the direction is outside the %s EW beam fan (col %.1f); the edge column is used' % (site, xcol))
+        if ew_fft:
+            print('NOTE: col %.2f is beyond columns 0 ... %d: with -t fft beams it is re-steered exactly (all 16 columns)'
+                  % (xcol, NB1 - 1))
+        else:
+            print('WARNING: the direction is outside the %s EW beam fan (col %.1f); the edge column is used' % (site, xcol))
     if ew_man is not None and abs(ew_man - xcol) > 1:
         print('WARNING: --ew %g is %.1f beams from the computed direction' % (ew_man, abs(ew_man - xcol)))
     ew_info = ew_setup(t300) if resteer else None
     if resteer:
         print('EW re-steered to column %.2f (recorded columns %d, %d): zcu216 logs %s, beam0 %g, theta_off %g deg, '
-              'antenna spacing %.2f m' % (ucol, np.floor(ucol), np.floor(ucol) + 1,
+              'antenna spacing %.2f m' % (ucol, np.floor(ucol) % NB1, (np.floor(ucol) + 1) % NB1,
               ', '.join(ew_info['logs']) or 'none (defaults)', ew_info['beam0'], ew_info['theta_off'], ew_info['sep']))
     else:
         print('EW column %d (recorded beam, no re-steering%s)' % (col, ', --ew_nearest' if ew_nearest else ''))
