@@ -30,16 +30,16 @@ import warnings
 import numpy as np
 warnings.filterwarnings('ignore', r'(All-NaN|Mean of empty|Degrees of freedom)')
 
-__version__ = '1.0 (2026-12-12)'
+__version__ = '1.0.3 (2026-12-13)'
 DT = 2.56e-6          # FPGA frame (spectrum) interval of the 390.625-kHz channels, s
 FHDR = 4096           # file header bytes
 HDR = np.dtype({'names': ['magic', 'version', 'hdr_size', 'host', 'site', 'ring', 'kind', 'part', 'nparts', 'nchan',
                           'groups', 'block', 'packet_number', 'f0_mhz', 'df_mhz', 'tsamp', 't_open', 'shift', 'cmdline',
-                          'nint', 'nfft', 'fbin', 'inv'],
+                          'nint', 'nfft', 'fbin', 'inv', 'dtype'],
                 'formats': ['S8', '<u4', '<u4', 'S32', 'S16', '<i4', '<i4', '<i4', '<i4', '<u4', '<u4', '<u4', '<u4',
-                            '<f8', '<f8', '<f8', '<f8', '<i4', 'S1024', '<i4', '<i4', '<i4', '<i4'],
+                            '<f8', '<f8', '<f8', '<f8', '<i4', 'S1024', '<i4', '<i4', '<i4', '<i4', '<i4'],
                 'offsets': [0, 8, 12, 16, 48, 64, 68, 72, 76, 80, 84, 88, 92, 96, 104, 112, 120, 128, 136, 1160, 1164,
-                            1168, 1172],
+                            1168, 1172, 1176],
                 'itemsize': FHDR})
 REC = np.dtype({'names': ['magic', 'type', 'flags', 'block', 'seqno', 'size', 'sample0', 't_unix', 'epoch_second',
                           'pps_count', 'wseq', 'beamid', 'ra', 'dec', 'l', 'm', 'gain', 'rms', 'clip', 't_write'],
@@ -153,6 +153,8 @@ class SBIRing:
         self.f0, self.df = float(h['f0_mhz']), float(h['df_mhz'])
         self.freq = self.f0 + self.df*np.arange(self.nchan)
         self.order = int(round((self.freq.min() - 300.0)//50))
+        self.bpv = 2 if int(h['dtype']) == 2 else 4      # bytes per value: float16 (default since 2026-12-13) or float32
+        self.vdt = '<f2' if self.bpv == 2 else '<f4'
         self.fpb = self.nint*self.nfft                       # frames per bin
         self.tbin = self.fpb*DT
         ok = np.flatnonzero(self.rec['epoch_second'] > 0)
@@ -173,10 +175,10 @@ class SBIRing:
     def __repr__(self):
         ngap = int(np.sum(np.diff(self.bi) != self.nbb))
         return ('<SBIRing %s ring%d order %d: %d ch %.3f-%.3f MHz (%.2f kHz), %.4f-ms bins, %s .. %s UTC '
-                '(%.1f s, %d blocks, %d gaps), nfft %d nint %d fbin %d>' % (
+                '(%.1f s, %d blocks, %d gaps), nfft %d nint %d fbin %d, %s>' % (
                     self.host, self.ring, self.order, self.nchan, self.freq[0], self.freq[-1], self.df*1e3,
                     self.tbin*1e3, utc(self.t0), utc(self.t1), self.t1 - self.t0, len(self.rec), ngap,
-                    self.nfft, self.nint, self.fbin))
+                    self.nfft, self.nint, self.fbin, 'float16' if self.bpv == 2 else 'float32'))
 
     def times(self, nbins, t_start):
         """start time (unix) of each of nbins bins from t_start; add tbin/2 for bin centres"""
@@ -200,7 +202,7 @@ class SBIRing:
             if hi <= lo:
                 continue
             e = self.rec[k]
-            p = self._mm[e['file']][int(e['off']):int(e['off']) + self.nbb*self.nchan*4].view('<f4')
+            p = self._mm[e['file']][int(e['off']):int(e['off']) + self.nbb*self.nchan*self.bpv].view(self.vdt)
             p = p.reshape(self.nbb, self.nchan)[lo - a:hi - a]
             out[lo - b0:hi - b0] = (p if chans is None else p[:, chans])*self.scale[k]
         return out, self.t0 + b0*self.tbin
