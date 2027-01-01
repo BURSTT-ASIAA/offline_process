@@ -126,12 +126,7 @@ def load_saved(fn):
 
 C = 2.998e8
 LAM400 = C/400e6
-# offline fallback for --src (J2000)
-KNOWN = {'B0329+54': ('03:32:59.37', '+54:34:43.6'), 'B0531+21': ('05:34:31.94', '+22:00:52.2'),
-         'CRAB': ('05:34:31.94', '+22:00:52.2'), 'TAUA': ('05:34:31.94', '+22:00:52.2'),
-         'B0950+08': ('09:53:09.31', '+07:55:35.8'), 'B1133+16': ('11:36:03.25', '+15:51:04.5'),
-         'B1933+16': ('19:35:47.83', '+16:16:40.0'), 'CASA': ('23:23:24.0', '+58:48:54'),
-         'CYGA': ('19:59:28.36', '+40:44:02.1'), 'VIRA': ('12:30:49.42', '+12:23:28.0')}
+# source names: src_resolve.py (the one table, 2027-01-01)
 
 
 ROT_OVERRIDE = {}            # site -> rotation (deg) replacing the getStationConfig value
@@ -190,29 +185,10 @@ def radec_to_lm(site, ra_deg, dec_deg, t_unix):
 
 
 def resolve_source(name, t_unix):
-    key = name.upper().replace(' ', '').replace('PSR', '')
-    if key in ('SUN', 'MOON'):
-        import ephem
-        from datetime import datetime, timezone
-        b = ephem.Sun() if key == 'SUN' else ephem.Moon()
-        b.compute(ephem.Date(datetime.fromtimestamp(t_unix, timezone.utc).replace(tzinfo=None)), epoch=ephem.J2000)
-        return np.degrees(float(b.a_ra)), np.degrees(float(b.a_dec)), 'ephem (J2000 astrometric at the event)'
-    try:
-        from astropy.coordinates import SkyCoord
-        for q in (name, 'PSR ' + name):
-            try:
-                c = SkyCoord.from_name(q)
-                return float(c.icrs.ra.deg), float(c.icrs.dec.deg), 'SkyCoord.from_name(%r)' % q
-            except Exception:
-                continue
-    except ImportError:
-        pass
-    k2 = key.replace('-', '').replace('_', '')
-    for k, (ra, dec) in KNOWN.items():
-        if k == key or k == k2:
-            from astropy.coordinates import Angle
-            return Angle(ra, 'hourangle').deg, Angle(dec, 'deg').deg, 'offline table'
-    raise ValueError('cannot resolve source %r (use --radec)' % name)
+    """name -> (ra_deg, dec_deg, how): src_resolve.resolve (Sun/Moon by ephem, astropy name services, then its local
+    table). The offline table that was here is merged into src_resolve.py (2027-01-01)."""
+    import src_resolve
+    return src_resolve.resolve(name, t_unix)
 
 
 if __name__ == '__main__':

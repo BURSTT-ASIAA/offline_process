@@ -510,7 +510,13 @@ if targetname.lower() == 'sun':
     print('target coord', body.ra, body.dec)
 
 else:
-    target_coord = SkyCoord.from_name(targetname)
+    try:
+        target_coord = SkyCoord.from_name(targetname)
+    except Exception:                   # not known to the name services: the local table of src_resolve.py
+        import src_resolve
+        ra_d, dec_d, how = src_resolve.resolve(targetname, Time(obsdt).unix)
+        target_coord = SkyCoord(ra_d*u.deg, dec_d*u.deg)
+        print('target %s resolved by %s' % (targetname, how))
 
     ra_h, ra_m, ra_s = target_coord.ra.hms
     ra_str = f"{int(ra_h):02}:{int(ra_m):02}:{ra_s:05.2f}"
